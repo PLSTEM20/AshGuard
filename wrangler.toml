@@ -1,0 +1,8 @@
+# Cloudflare Pages configuration for the AshGuard front end.
+#
+# Cloudflare Pages serves the static Vite build in dist/. The Express + SQLite
+# API cannot run on Pages, so /api and /uploads are proxied by Pages Functions
+# to the separately hosted Node API configured with API_ORIGIN.
+name = "ashguard"
+compatibility_date = "2026-11-25"
+pages_build_output_dir = "./dist"

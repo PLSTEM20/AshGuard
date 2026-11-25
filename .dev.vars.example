@@ -1,0 +1,3 @@
+# Used by `wrangler pages dev` (copy this file to .dev.vars).
+# Start the local API with `npm run dev:server` first.
+API_ORIGIN=http://127.0.0.1:8787

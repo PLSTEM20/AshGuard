@@ -1,0 +1,147 @@
+/* ==========================================================================
+   AshGuard design tokens
+   A calm, environmental-tech palette: deep forest, moss, sage, warm paper.
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* Type */
+  --font-sans: "DM Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-display: "Fraunces", "Iowan Old Style", Georgia, "Times New Roman", serif;
+
+  /* Greens */
+  --forest-950: #0b2418;
+  --forest-900: #123322;
+  --forest-850: #173a28;
+  --forest-800: #1f4d33;
+  --forest-700: #2a6442;
+  --forest-600: #357650;
+  --moss-500: #3f8a5b;
+  --moss-400: #5ea273;
+  --moss-300: #86bb94;
+  --sage-400: #a7c957;
+  --sage-300: #bdd67f;
+  --sage-200: #d3e3a5;
+  --sage-100: #e4edc8;
+  --sage-50: #f0f4e2;
+
+  /* Warm neutrals */
+  --cream-200: #f1eee2;
+  --cream-100: #f6f4ea;
+  --cream-50: #faf9f3;
+  --paper: #fffdf8;
+  --white: #ffffff;
+  --sand: #eee8d8;
+  --sand-deep: #e5ddc8;
+
+  /* Ink */
+  --ink: #18261d;
+  --ink-soft: #34463a;
+  --ink-muted: #4f6155;
+  --muted: #68786d;
+  --muted-light: #8a978d;
+  --muted-on-dark: #b9c9b6;
+
+  /* Lines and surfaces */
+  --line: #e1e6da;
+  --line-strong: #ccd6c6;
+  --line-dark: rgba(255, 255, 255, 0.12);
+  --surface: #ffffff;
+  --surface-raised: #fffdf8;
+  --surface-soft: #f4f6ee;
+  --surface-tint: #eef3e4;
+
+  /* Functional colours */
+  --green: #3f8a5b;
+  --green-soft: #e7f2e9;
+  --green-ink: #286843;
+  --amber: #b98a25;
+  --amber-soft: #faf1d8;
+  --amber-ink: #876317;
+  --orange: #d8782f;
+  --orange-soft: #fbebdd;
+  --orange-ink: #9f4e17;
+  --red: #bf4534;
+  --red-soft: #f8e4df;
+  --red-ink: #8f2f21;
+  --blue: #4b7ea1;
+  --blue-soft: #e8f1f6;
+  --blue-ink: #2e5a78;
+  --brown: #8a6f47;
+  --brown-soft: #f1e9da;
+  --brown-ink: #66512f;
+
+  /* Tree status */
+  --status-clear: #3f8a5b;
+  --status-monitor: #c79a33;
+  --status-warning: #d8782f;
+  --status-inspection: #bf4534;
+
+  /* Radii */
+  --radius-xs: 8px;
+  --radius-sm: 11px;
+  --radius-md: 15px;
+  --radius-lg: 20px;
+  --radius-xl: 26px;
+  --radius-2xl: 34px;
+  --radius-pill: 999px;
+
+  /* Shadows */
+  --shadow-xs: 0 1px 2px rgba(20, 45, 30, 0.05);
+  --shadow-sm: 0 2px 8px rgba(20, 45, 30, 0.06);
+  --shadow-md: 0 10px 30px -12px rgba(20, 45, 30, 0.18);
+  --shadow-lg: 0 24px 60px -24px rgba(15, 38, 25, 0.28);
+  --shadow-xl: 0 40px 90px -40px rgba(10, 32, 20, 0.4);
+  --shadow-pop: 0 18px 40px -18px rgba(15, 38, 25, 0.34);
+
+  /* Layout */
+  --sidebar-width: 276px;
+  --pro-sidebar-width: 272px;
+  --topbar-height: 74px;
+  --page-max: 1260px;
+  --pro-page-max: 1440px;
+  --content-gutter: clamp(18px, 3.4vw, 44px);
+
+  /* Motion */
+  --ease: cubic-bezier(0.2, 0.75, 0.3, 1);
+  --transition-fast: 140ms var(--ease);
+  --transition: 200ms var(--ease);
+  --transition-slow: 420ms var(--ease);
+
+  /* Layers */
+  --z-map: 1;
+  --z-topbar: 40;
+  --z-sidebar: 50;
+  --z-mobile-nav: 60;
+  --z-drawer: 100;
+  --z-modal: 200;
+  --z-toast: 300;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #bfcbb8 transparent;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #c4cfbd;
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #a8b7a0;
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
