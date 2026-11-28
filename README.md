@@ -332,12 +332,20 @@ Copy `.env.example` to `.env` if you want to override defaults.
 | `PORT` | `8787` | API / production web port |
 | `DATABASE_PATH` | `data/ashguard.db` | Alternate SQLite file; relative paths resolve from the project root |
 | `COOKIE_SECURE` | `false` | Set to `true` behind HTTPS |
-| `AI_API_KEY` | unset | Enables live server-side vision screening |
+| `GEMINI_API_KEY` | unset | Enables server-side Google Gemini image screening; takes precedence over `AI_API_KEY` |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini vision model name |
+| `AI_API_KEY` | unset | Enables live screening through an OpenAI-compatible provider when Gemini is not configured |
 | `AI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible endpoint |
 | `AI_MODEL` | `gpt-4.1-mini` | Vision model name |
 | `APP_ORIGIN` | `http://localhost:5173` | Reference origin for local runs |
 
-Without `AI_API_KEY`, the app deliberately stays in demo mode.
+Without either `GEMINI_API_KEY` or `AI_API_KEY`, the app deliberately stays in demo mode. Keep provider keys in server-side environment variables, never in the browser bundle.
+
+### Vercel SQL and Blob configuration scaffold
+
+`.env.vercel.example` lists the server-side variable names expected from Vercel's Neon and Blob integrations. `database/schema.postgres.sql` creates the PostgreSQL tables and indexes for a new, empty Neon database; run it in the Neon SQL editor after provisioning the database.
+
+This is configuration groundwork only: the current API still uses synchronous local SQLite and disk uploads, so it does not yet read `POSTGRES_URL` or `BLOB_READ_WRITE_TOKEN`. Do not deploy the existing API to Vercel expecting persistent accounts or photos until the API and upload handlers are migrated to those services.
 
 ---
 
