@@ -341,11 +341,11 @@ Copy `.env.example` to `.env` if you want to override defaults.
 
 Without either `GEMINI_API_KEY` or `AI_API_KEY`, the app deliberately stays in demo mode. Keep provider keys in server-side environment variables, never in the browser bundle.
 
-### Vercel SQL and Blob configuration scaffold
+### Vercel SQL and Blob
 
-`.env.vercel.example` lists the server-side variable names expected from Vercel's Neon and Blob integrations. `database/schema.postgres.sql` creates the PostgreSQL tables and indexes for a new, empty Neon database; run it in the Neon SQL editor after provisioning the database.
+The Vercel deployment uses Neon through `POSTGRES_URL` for application data and private Vercel Blob storage through `BLOB_READ_WRITE_TOKEN` for uploaded photos. `database/schema.postgres.sql` is the schema for a new Neon database; existing databases should apply the ordered files in `database/migrations/`. Gemini screening is optional and uses the server-side `GEMINI_API_KEY`; without it, image analysis stays in clearly labeled demo mode.
 
-This is configuration groundwork only: the current API still uses synchronous local SQLite and disk uploads, so it does not yet read `POSTGRES_URL` or `BLOB_READ_WRITE_TOKEN`. Do not deploy the existing API to Vercel expecting persistent accounts or photos until the API and upload handlers are migrated to those services.
+Copy the variables from `.env.vercel.example` into Vercel's project environment settings. The Vercel deployment is cloud-backed and fails closed if `POSTGRES_URL` is missing; local SQLite/disk storage remains available only when running the app outside Vercel.
 
 ---
 

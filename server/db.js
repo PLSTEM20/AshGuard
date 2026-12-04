@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { neon } from "@neondatabase/serverless";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -6,16 +7,108 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 const dataDir = path.join(rootDir, "data");
-fs.mkdirSync(dataDir, { recursive: true });
+const usePostgres = Boolean(process.env.POSTGRES_URL);
+if (process.env.VERCEL && !usePostgres) {
+  throw new Error("POSTGRES_URL must be configured for Vercel deployments.");
+}
+if (!usePostgres) fs.mkdirSync(dataDir, { recursive: true });
 
 const dbPath = process.env.DATABASE_PATH
   ? path.resolve(rootDir, process.env.DATABASE_PATH)
   : path.join(dataDir, "ashguard.db");
 
-export const db = new DatabaseSync(dbPath);
-db.exec("PRAGMA journal_mode = WAL;");
-db.exec("PRAGMA foreign_keys = ON;");
-db.exec("PRAGMA busy_timeout = 5000;");
+function numberedParameters(query) {
+  let index = 0;
+  let quote = null;
+  let output = "";
+  for (let i = 0; i < query.length; i += 1) {
+    const character = query[i];
+    if (quote) {
+      output += character;
+      if (character === quote && query[i + 1] === quote) {
+        output += query[++i];
+      } else if (character === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (character === "'" || character === '"') {
+      quote = character;
+      output += character;
+    } else if (character === "?") {
+      output += `$${++index}`;
+    } else {
+      output += character;
+    }
+  }
+  return output.replace(/\bdate\(([^)]+)\)/gi, "($1::date)");
+}
+
+const numericResultColumns = new Set([
+  "count",
+  "c",
+  "rank",
+  "members",
+  "points",
+  "total",
+  "open",
+  "observations",
+  "attendees",
+  "assigned_open",
+  "inspections_completed",
+]);
+
+function createPostgresDatabase() {
+  const sql = neon(process.env.POSTGRES_URL);
+  const tablesWithIdentity = new Set([
+    "organizations", "teams", "users", "uploads", "trees", "analyses",
+    "observations", "reports", "report_updates", "inspections", "notifications",
+    "missions", "mission_progress", "points_ledger", "challenges", "restoration_sites",
+    "restoration_observations", "events",
+  ]);
+  const query = async (statement, params = []) => {
+    let text = numberedParameters(statement.trim().replace(/;$/, ""));
+    const insert = text.match(/^INSERT\s+(?:OR\s+IGNORE\s+)?INTO\s+([a-z_]+)/i);
+    if (/^INSERT\s+OR\s+IGNORE\s+INTO/i.test(text)) {
+      text = text.replace(/^INSERT\s+OR\s+IGNORE\s+INTO/i, "INSERT INTO");
+      if (!/\bON\s+CONFLICT\b/i.test(text)) text += " ON CONFLICT DO NOTHING";
+    }
+    if (insert && tablesWithIdentity.has(insert[1].toLowerCase()) && !/\bRETURNING\b/i.test(text)) {
+      text += " RETURNING id";
+    }
+    const rows = await sql.query(text, params);
+    for (const row of rows) {
+      for (const column of numericResultColumns) {
+        const value = row[column];
+        if (typeof value === "string" && /^\d+$/.test(value)) {
+          const number = Number(value);
+          if (Number.isSafeInteger(number)) row[column] = number;
+        }
+      }
+    }
+    return rows;
+  };
+  return {
+    prepare(statement) {
+      return {
+        get: async (...params) => (await query(statement, params))[0],
+        all: async (...params) => query(statement, params),
+        run: async (...params) => {
+          const rows = await query(statement, params);
+          return { lastInsertRowid: rows[0]?.id, changes: rows.length };
+        },
+      };
+    },
+    exec: async (statement) => query(statement),
+  };
+}
+
+export const db = usePostgres ? createPostgresDatabase() : new DatabaseSync(dbPath);
+if (!usePostgres) {
+  db.exec("PRAGMA journal_mode = WAL;");
+  db.exec("PRAGMA foreign_keys = ON;");
+  db.exec("PRAGMA busy_timeout = 5000;");
+}
 
 export const nowIso = () => new Date().toISOString();
 
@@ -338,12 +431,15 @@ CREATE INDEX IF NOT EXISTS idx_follows_user ON tree_follows(user_id);
 CREATE INDEX IF NOT EXISTS idx_inspections_org ON inspections(org_id, status);
 `;
 
-db.exec(schema);
+if (!usePostgres) db.exec(schema);
 
-export function runInTransaction(fn) {
+export async function runInTransaction(fn) {
+  if (usePostgres) {
+    throw new Error("runInTransaction is not supported by the Neon HTTP driver.");
+  }
   db.exec("BEGIN");
   try {
-    const result = fn();
+    const result = await fn();
     db.exec("COMMIT");
     return result;
   } catch (error) {
@@ -352,13 +448,13 @@ export function runInTransaction(fn) {
   }
 }
 
-export function getSetting(key, fallback = null) {
-  const row = db.prepare("SELECT value FROM settings WHERE key = ?").get(key);
+export async function getSetting(key, fallback = null) {
+  const row = await db.prepare("SELECT value FROM settings WHERE key = ?").get(key);
   return row?.value ?? fallback;
 }
 
-export function setSetting(key, value) {
-  db.prepare(
+export async function setSetting(key, value) {
+  await db.prepare(
     "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
   ).run(key, String(value));
 }
