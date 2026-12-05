@@ -5,13 +5,15 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import { del, get, put } from "@vercel/blob";
 import {
   db,
   nowIso,
   UPLOAD_DIR,
   ROOT_DIR,
-  runInTransaction,
 } from "./db.js";
 import { seedDatabase } from "./seed.js";
 import {
@@ -69,8 +71,8 @@ const PORT = Number(process.env.PORT || 8787);
 const app = express();
 const distDir = path.join(ROOT_DIR, "dist");
 
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-seedDatabase();
+if (!process.env.POSTGRES_URL) fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+if (!process.env.POSTGRES_URL) seedDatabase();
 
 class HttpError extends Error {
   constructor(status, message, details) {
@@ -122,17 +124,21 @@ function avatarColor() {
   const colors = ["#2a6442", "#4b7ea1", "#8a6f47", "#7a5f8a", "#8a9a45", "#5e7a8a"];
   return colors[Math.floor(Math.random() * colors.length)];
 }
-function photoOwnedBy(userId, url) {
+async function photoOwnedBy(userId, url) {
+  const row = await getOwnedUpload(userId, url);
+  return row?.url ?? null;
+}
+async function getOwnedUpload(userId, url) {
   if (!url) return null;
   const clean = text(url, 500);
   if (!clean.startsWith("/uploads/")) throw new HttpError(400, "Invalid photo reference.");
-  const row = db.prepare("SELECT * FROM uploads WHERE url = ? AND user_id = ?").get(clean, userId);
+  const row = await db.prepare("SELECT * FROM uploads WHERE url = ? AND user_id = ?").get(clean, userId);
   if (!row) throw new HttpError(403, "That photo does not belong to your account.");
-  return clean;
+  return row;
 }
-function getOwnedAnalysis(userId, analysisId) {
+async function getOwnedAnalysis(userId, analysisId) {
   if (!analysisId) return null;
-  const row = db
+  const row = await db
     .prepare("SELECT * FROM analyses WHERE id = ? AND user_id = ?")
     .get(text(analysisId, 100), userId);
   if (!row) throw new HttpError(403, "That analysis does not belong to your account.");
@@ -148,7 +154,7 @@ function isOrgProfessional(user, orgId) {
     Number(user.organization_id) === Number(orgId)
   );
 }
-function getTreeRow(treeId) {
+async function getTreeRow(treeId) {
   return db
     .prepare(
       `SELECT t.*, u.name AS owner_name, u.avatar_color AS owner_color, o.name AS organization_name
@@ -168,8 +174,8 @@ function canAccessTree(tree, user) {
 function treeRank(status) {
   return { clear: 0, monitor: 1, warning: 2, inspection: 3 }[status] ?? 0;
 }
-function bumpTreeStatus(treeId, nextStatus, { reviewStatus } = {}) {
-  const tree = db.prepare("SELECT * FROM trees WHERE id = ?").get(treeId);
+async function bumpTreeStatus(treeId, nextStatus, { reviewStatus } = {}) {
+  const tree = await db.prepare("SELECT * FROM trees WHERE id = ?").get(treeId);
   if (!tree) return;
   const finalStatus =
     tree.confirmed_eab && treeRank(nextStatus) < 3 ? "inspection" : nextStatus;
@@ -186,10 +192,10 @@ function bumpTreeStatus(treeId, nextStatus, { reviewStatus } = {}) {
   fields.push("updated_at = ?");
   values.push(nowIso());
   values.push(treeId);
-  db.prepare(`UPDATE trees SET ${fields.join(", ")} WHERE id = ?`).run(...values);
+  await db.prepare(`UPDATE trees SET ${fields.join(", ")} WHERE id = ?`).run(...values);
 }
-function applyStatusToTree(report, status, professional) {
-  const tree = db.prepare("SELECT * FROM trees WHERE id = ?").get(report.tree_id);
+async function applyStatusToTree(report, status, professional) {
+  const tree = await db.prepare("SELECT * FROM trees WHERE id = ?").get(report.tree_id);
   if (!tree) return;
   const now = nowIso();
   let monitoringStatus = tree.monitoring_status;
@@ -222,16 +228,16 @@ function applyStatusToTree(report, status, professional) {
     if (!confirmed) monitoringStatus = "monitor";
     else monitoringStatus = "inspection";
   }
-  db.prepare(
+  await db.prepare(
     `UPDATE trees SET monitoring_status = ?, review_status = ?, confirmed_eab = ?,
      updated_at = ? WHERE id = ?`,
   ).run(monitoringStatus, reviewStatus, confirmed ? 1 : 0, now, tree.id);
 }
-function ensureReviewAward(reportId, professional) {
-  const report = db.prepare("SELECT * FROM reports WHERE id = ?").get(reportId);
+async function ensureReviewAward(reportId, professional) {
+  const report = await db.prepare("SELECT * FROM reports WHERE id = ?").get(reportId);
   if (!report || report.verified_awarded || !isReviewedStatus(report.status)) return false;
-  db.prepare("UPDATE reports SET verified_awarded = 1 WHERE id = ?").run(report.id);
-  awardPoints(
+  await db.prepare("UPDATE reports SET verified_awarded = 1 WHERE id = ?").run(report.id);
+  await awardPoints(
     report.user_id,
     "report_reviewed",
     `Professional review completed · ${report.ticket}`,
@@ -239,9 +245,9 @@ function ensureReviewAward(reportId, professional) {
     "report",
     report.id,
   );
-  addMissionProgress(report.user_id, "reviewed_report", 1);
-  checkAndAwardBadges(report.user_id);
-  notify(
+  await addMissionProgress(report.user_id, "reviewed_report", 1);
+  await checkAndAwardBadges(report.user_id);
+  await notify(
     report.user_id,
     "reports",
     "points",
@@ -263,9 +269,9 @@ function statusUpdateMessage(status, professionalName) {
   };
   return messages[status] || `Status updated to ${REPORT_STATUSES[status]?.label || status}.`;
 }
-function notifyReportStatus(report, status, professionalName) {
+async function notifyReportStatus(report, status, professionalName) {
   const label = REPORT_STATUSES[status]?.label || status;
-  notify(
+  await notify(
     report.user_id,
     "reports",
     status === "confirmed_eab" ? "confirmed" : "status",
@@ -273,7 +279,7 @@ function notifyReportStatus(report, status, professionalName) {
     `${professionalName} updated your report. Open the tree to read the public findings.`,
     `/trees/${report.tree_id}?report=${report.id}`,
   );
-  notifyFollowers(
+  await notifyFollowers(
     report.tree_id,
     report.user_id,
     "status",
@@ -282,8 +288,8 @@ function notifyReportStatus(report, status, professionalName) {
     `/trees/${report.tree_id}?report=${report.id}`,
   );
 }
-function addReportUpdate(reportId, data) {
-  const result = db
+async function addReportUpdate(reportId, data) {
+  const result = await db
     .prepare(
       `INSERT INTO report_updates
         (report_id, author_id, author_name, author_role, kind, message, old_status, new_status, is_public, created_at)
@@ -303,15 +309,14 @@ function addReportUpdate(reportId, data) {
     );
   return Number(result.lastInsertRowid);
 }
-function getProTreeIds(orgId) {
-  return db
+async function getProTreeIds(orgId) {
+  return (await db
     .prepare("SELECT id FROM trees WHERE organization_id = ?")
-    .all(orgId)
-    .map((row) => row.id);
+    .all(orgId)).map((row) => row.id);
 }
-function getOrgReportCounts(orgId) {
+async function getOrgReportCounts(orgId) {
   const counts = Object.fromEntries(Object.keys(REPORT_STATUSES).map((key) => [key, 0]));
-  const rows = db
+  const rows = await db
     .prepare("SELECT status, COUNT(*) AS count FROM reports WHERE org_id = ? GROUP BY status")
     .all(orgId);
   for (const row of rows) counts[row.status] = row.count;
@@ -332,7 +337,7 @@ app.use(express.json({ limit: "2mb" }));
 app.use(attachUser);
 
 // Local image uploads
-const storage = multer.diskStorage({
+const diskStorage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
   filename: (_req, file, cb) => {
     const extension =
@@ -341,7 +346,7 @@ const storage = multer.diskStorage({
   },
 });
 const upload = multer({
-  storage,
+  storage: process.env.POSTGRES_URL ? multer.memoryStorage() : diskStorage,
   limits: { fileSize: 12 * 1024 * 1024, files: 1 },
   fileFilter: (_req, file, cb) => {
     if (["image/jpeg", "image/png", "image/webp"].includes(file.mimetype)) cb(null, true);
@@ -349,11 +354,7 @@ const upload = multer({
   },
 });
 
-function verifyImageSignature(filePath) {
-  const buffer = Buffer.alloc(12);
-  const fd = fs.openSync(filePath, "r");
-  fs.readSync(fd, buffer, 0, 12, 0);
-  fs.closeSync(fd);
+function verifyImageSignature(buffer) {
   const isJpeg = buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
   const isPng = buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
   const isWebp =
@@ -363,43 +364,50 @@ function verifyImageSignature(filePath) {
 }
 
 // Protect uploaded images and respect restricted-tree privacy.
-app.get("/uploads/:filename", requireAuth, (req, res, next) => {
-  try {
-    const filename = path.basename(req.params.filename);
-    const filePath = path.join(UPLOAD_DIR, filename);
-    if (!fs.existsSync(filePath)) return res.status(404).json({ error: "Photo not found." });
-    const url = `/uploads/${filename}`;
-    const ownUpload = db
-      .prepare("SELECT 1 FROM uploads WHERE url = ? AND user_id = ?")
-      .get(url, req.user.id);
-    let allowed = Boolean(ownUpload);
-    if (!allowed) {
-      const refs = db
-        .prepare(
-          `SELECT t.* FROM observations o JOIN trees t ON t.id = o.tree_id WHERE o.photo_url = ?
-           UNION
-           SELECT t.* FROM reports r JOIN trees t ON t.id = r.tree_id WHERE r.photo_url = ?`,
-        )
-        .all(url, url);
-      const restricted = refs.filter((tree) => tree.privacy === "restricted");
-      const permittedRestricted = restricted.every(
-        (tree) =>
-          tree.registered_by === req.user.id ||
-          isOrgProfessional(req.user, tree.organization_id),
-      );
-      allowed = refs.some((tree) => tree.privacy === "public") || (restricted.length > 0 && permittedRestricted);
-    }
-    if (!allowed) return res.status(403).json({ error: "You do not have access to this photo." });
-    res.setHeader("Cache-Control", "private, max-age=3600");
-    return res.sendFile(filePath);
-  } catch (error) {
-    next(error);
+app.get(["/uploads/:filename", "/api/uploads/:filename"], requireAuth, ah(async (req, res) => {
+  const filename = path.basename(req.params.filename);
+  const url = `/uploads/${filename}`;
+  const file = await db.prepare("SELECT * FROM uploads WHERE url = ?").get(url);
+  const refs = await db
+    .prepare(
+      `SELECT t.* FROM observations o JOIN trees t ON t.id = o.tree_id WHERE o.photo_url = ?
+       UNION
+       SELECT t.* FROM reports r JOIN trees t ON t.id = r.tree_id WHERE r.photo_url = ?`,
+    )
+    .all(url, url);
+  const restricted = refs.filter((tree) => tree.privacy === "restricted");
+  const permittedRestricted = restricted.every(
+    (tree) =>
+      tree.registered_by === req.user.id ||
+      isOrgProfessional(req.user, tree.organization_id),
+  );
+  const isOwner = Number(file?.user_id) === Number(req.user.id);
+  const allowed =
+    isOwner ||
+    refs.some((tree) => tree.privacy === "public") ||
+    (restricted.length > 0 && permittedRestricted);
+  if (!file) return res.status(404).json({ error: "Photo not found." });
+  if (!allowed) return res.status(403).json({ error: "You do not have access to this photo." });
+
+  res.setHeader("Cache-Control", "private, max-age=3600");
+  if (process.env.POSTGRES_URL) {
+    if (!file.blob_url) return res.status(404).json({ error: "Photo not found." });
+    const blob = await get(file.blob_url, { access: "private" });
+    if (!blob || blob.statusCode !== 200) return res.status(404).json({ error: "Photo not found." });
+    res.setHeader("Content-Type", blob.blob.contentType);
+    res.setHeader("Content-Length", String(blob.blob.size));
+    await pipeline(Readable.fromWeb(blob.stream), res);
+    return;
   }
-});
+
+  const filePath = path.join(UPLOAD_DIR, filename);
+  if (!fs.existsSync(filePath)) return res.status(404).json({ error: "Photo not found." });
+  res.sendFile(filePath);
+}));
 
 // Runtime configuration (no secrets)
-app.get("/api/config", (_req, res) => {
-  const orgs = db
+app.get("/api/config", ah(async (_req, res) => {
+  const orgs = await db
     .prepare(
       "SELECT id, name, kind, service_area, reports_enabled FROM organizations ORDER BY reports_enabled DESC, name",
     )
@@ -438,7 +446,7 @@ app.get("/api/config", (_req, res) => {
     },
     serverTime: nowIso(),
   });
-});
+}));
 
 app.get("/api/health", (_req, res) => {
   res.json({ ok: true, service: "ashguard-api", time: nowIso(), aiMode: aiMode() });
@@ -458,13 +466,13 @@ app.post(
     const teamCode = text(req.body?.teamCode, 40).toUpperCase();
     let teamId = null;
     if (teamCode) {
-      const team = db.prepare("SELECT id FROM teams WHERE code = ?").get(teamCode);
+      const team = await db.prepare("SELECT id FROM teams WHERE code = ?").get(teamCode);
       if (!team) throw new HttpError(400, "That team code was not found. You can leave it blank.");
       teamId = team.id;
     }
-    const existing = db.prepare("SELECT id FROM users WHERE email = ?").get(email);
+    const existing = await db.prepare("SELECT id FROM users WHERE email = ?").get(email);
     if (existing) throw new HttpError(409, "An account with that email already exists.");
-    const result = db
+    const result = await db
       .prepare(
         `INSERT INTO users (name, email, password_hash, role, team_id, points, bio, city, avatar_color, created_at)
          VALUES (?, ?, ?, 'community', ?, 0, '', ?, ?, ?)`,
@@ -479,7 +487,7 @@ app.post(
         nowIso(),
       );
     const userId = Number(result.lastInsertRowid);
-    notify(
+    await notify(
       userId,
       "community",
       "welcome",
@@ -487,9 +495,9 @@ app.post(
       "Start with a tree nearby: take a clear photo of the trunk, bark, and canopy. Your observations become part of a shared early-warning record.",
       "/home",
     );
-    const token = createSession(userId);
+    const token = await createSession(userId);
     setSessionCookie(res, token);
-    const user = db
+    const user = await db
       .prepare(
         `SELECT u.*, t.name AS team_name, t.school AS team_school
          FROM users u LEFT JOIN teams t ON t.id = u.team_id WHERE u.id = ?`,
@@ -508,7 +516,7 @@ app.post(
     const password = requirePassword(req.body?.password);
     const organizationId = requireNumber(req.body?.organizationId, "Organization", { min: 1 });
     const accessCode = text(req.body?.accessCode, 100);
-    const org = db.prepare("SELECT * FROM organizations WHERE id = ?").get(organizationId);
+    const org = await db.prepare("SELECT * FROM organizations WHERE id = ?").get(organizationId);
     if (!org) throw new HttpError(404, "That organization was not found.");
     if (!org.reports_enabled) {
       throw new HttpError(
@@ -522,12 +530,12 @@ app.post(
         "The organization access code is invalid. Professional accounts require an approved invite code.",
       );
     }
-    const existing = db.prepare("SELECT id FROM users WHERE email = ?").get(email);
+    const existing = await db.prepare("SELECT id FROM users WHERE email = ?").get(email);
     if (existing) throw new HttpError(409, "An account with that email already exists.");
-    const existingPros = db
+    const existingPros = (await db
       .prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'professional' AND organization_id = ?")
-      .get(organizationId).count;
-    const result = db
+      .get(organizationId)).count;
+    const result = await db
       .prepare(
         `INSERT INTO users (name, email, password_hash, role, organization_id, org_admin, certified, points, bio, city, avatar_color, title, created_at)
          VALUES (?, ?, ?, 'professional', ?, ?, 1, 0, '', '', ?, ?, ?)`,
@@ -544,7 +552,7 @@ app.post(
         nowIso(),
       );
     const userId = Number(result.lastInsertRowid);
-    notify(
+    await notify(
       userId,
       "reports",
       "welcome",
@@ -552,9 +560,9 @@ app.post(
       "Your account can review reports, record inspections, and update tree records for your organization. EAB confirmation requires a certified professional.",
       "/pro",
     );
-    const token = createSession(userId);
+    const token = await createSession(userId);
     setSessionCookie(res, token);
-    const user = db
+    const user = await db
       .prepare(
         `SELECT u.*, o.name AS organization_name, o.kind AS organization_kind
          FROM users u LEFT JOIN organizations o ON o.id = u.organization_id WHERE u.id = ?`,
@@ -570,7 +578,7 @@ app.post(
   ah(async (req, res) => {
     const email = requireEmail(req.body?.email);
     const password = typeof req.body?.password === "string" ? req.body.password : "";
-    const user = db
+    const user = await db
       .prepare(
         `SELECT u.*, o.name AS organization_name, o.kind AS organization_kind,
                 t.name AS team_name, t.school AS team_school
@@ -583,32 +591,32 @@ app.post(
     if (!user || !verifyPassword(password, user.password_hash)) {
       throw new HttpError(401, "Email or password is incorrect.");
     }
-    const token = createSession(user.id);
+    const token = await createSession(user.id);
     setSessionCookie(res, token);
-    const unread = db
+    const unread = await db
       .prepare("SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND read = 0")
-      .get(user.id).count;
+      .get(user.id);
     res.json({
       user: sanitizeUser(user),
-      unreadCount: unread,
+      unreadCount: unread.count,
       redirect: user.role === "professional" ? "/pro" : "/home",
     });
   }),
 );
 
-app.post("/api/auth/logout", (req, res) => {
-  destroySession(req);
+app.post("/api/auth/logout", ah(async (req, res) => {
+  await destroySession(req);
   clearSessionCookie(res);
   res.json({ ok: true });
-});
+}));
 
-app.get("/api/auth/me", (req, res) => {
+app.get("/api/auth/me", ah(async (req, res) => {
   if (!req.user) return res.json({ user: null });
-  const unread = db
+  const unread = await db
     .prepare("SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND read = 0")
-    .get(req.user.id).count;
-  res.json({ user: sanitizeUser(req.user), unreadCount: unread });
-});
+    .get(req.user.id);
+  res.json({ user: sanitizeUser(req.user), unreadCount: unread.count });
+}));
 
 app.patch(
   "/api/auth/profile",
@@ -621,12 +629,12 @@ app.patch(
     if (typeof req.body?.teamCode === "string" && req.user.role === "community") {
       const code = text(req.body.teamCode, 40).toUpperCase();
       if (code) {
-        const team = db.prepare("SELECT id FROM teams WHERE code = ?").get(code);
+        const team = await db.prepare("SELECT id FROM teams WHERE code = ?").get(code);
         if (!team) throw new HttpError(400, "That team code was not found.");
         teamId = team.id;
       }
     }
-    db.prepare(
+    await db.prepare(
       `UPDATE users SET name = ?, bio = ?, city = ?, team_id = ?,
        notify_reports = ?, notify_missions = ?, notify_community = ? WHERE id = ?`,
     ).run(
@@ -639,7 +647,7 @@ app.patch(
       bool(req.body?.notifyCommunity ?? req.user.notify_community) ? 1 : 0,
       req.user.id,
     );
-    const fresh = db
+    const fresh = await db
       .prepare(
         `SELECT u.*, o.name AS organization_name, o.kind AS organization_kind,
                 t.name AS team_name, t.school AS team_school
@@ -657,16 +665,16 @@ app.post(
   ah(async (req, res) => {
     const current = typeof req.body?.currentPassword === "string" ? req.body.currentPassword : "";
     const next = requirePassword(req.body?.newPassword);
-    const row = db.prepare("SELECT password_hash FROM users WHERE id = ?").get(req.user.id);
+    const row = await db.prepare("SELECT password_hash FROM users WHERE id = ?").get(req.user.id);
     if (!verifyPassword(current, row.password_hash)) {
       throw new HttpError(400, "Your current password is incorrect.");
     }
-    db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(
+    await db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(
       hashPassword(next),
       req.user.id,
     );
     if (req.sessionTokenHash) {
-      db.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?").run(
+      await db.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?").run(
         req.user.id,
         req.sessionTokenHash,
       );
@@ -680,7 +688,7 @@ app.get(
   "/api/trees",
   requireAuth,
   ah(async (req, res) => {
-    let trees = getTreeRowsForUser(req.user);
+    let trees = await getTreeRowsForUser(req.user);
     if (req.user.role === "professional") {
       // Professionals see public trees plus restricted trees routed to their organization.
       trees = trees.filter(
@@ -705,13 +713,13 @@ app.get(
   "/api/trees/:id",
   requireAuth,
   ah(async (req, res) => {
-    const tree = db.prepare("SELECT * FROM trees WHERE id = ?").get(Number(req.params.id));
+    const tree = await db.prepare("SELECT * FROM trees WHERE id = ?").get(Number(req.params.id));
     if (!tree) throw new HttpError(404, "Tree not found.");
     if (tree.privacy === "restricted" && !canAccessTree(tree, req.user)) {
       // Approximate profile is still useful, but only show it if it exists publicly.
       if (req.user.role !== "community") throw new HttpError(403, "You do not have access to this tree.");
     }
-    const detail = getTreeDetail(tree.id, req.user);
+    const detail = await getTreeDetail(tree.id, req.user);
     res.json(detail);
   }),
 );
@@ -727,8 +735,8 @@ app.post(
       max: 180,
     });
     const privacy = req.body?.privacy === "public" && bool(req.body?.landAccess) ? "public" : "restricted";
-    const analysis = getOwnedAnalysis(req.user.id, req.body?.analysisId);
-    const directPhoto = req.body?.photoUrl ? photoOwnedBy(req.user.id, req.body.photoUrl) : null;
+    const analysis = await getOwnedAnalysis(req.user.id, req.body?.analysisId);
+    const directPhoto = req.body?.photoUrl ? await photoOwnedBy(req.user.id, req.body.photoUrl) : null;
     const photoUrl = analysis?.photo_url || directPhoto || null;
     const notes = text(req.body?.notes, 2000);
     const aiResult = analysis?.result || null;
@@ -740,11 +748,11 @@ app.post(
           bool(req.body?.requestInspection),
         )
       : "clear";
-    const routed = routeToOrganization(lat, lng);
+    const routed = await routeToOrganization(lat, lng);
     const orgId = routed?.org?.id ?? null;
-    const code = nextTreeCode();
+    const code = await nextTreeCode();
     const now = nowIso();
-    const result = db
+    const result = await db
       .prepare(
         `INSERT INTO trees
           (code, species, common_name, lat, lng, location_label, privacy, land_access, registered_by, organization_id,
@@ -772,7 +780,7 @@ app.post(
     const treeId = Number(result.lastInsertRowid);
     let observationId = null;
     if (photoUrl || notes || aiResult) {
-      const obs = db
+      const obs = await db
         .prepare(
           `INSERT INTO observations
             (tree_id, user_id, photo_url, notes, ai_json, ai_mode, risk_score, signs_json, type, created_at)
@@ -792,7 +800,7 @@ app.post(
       observationId = Number(obs.lastInsertRowid);
     }
     const pointsAwarded = [];
-    awardPoints(
+    await awardPoints(
       req.user.id,
       "tree_registration",
       `Registered ${code}`,
@@ -802,7 +810,7 @@ app.post(
     );
     pointsAwarded.push({ label: `Tree registration · ${code}`, points: 20 });
     if (photoUrl) {
-      awardPoints(
+      await awardPoints(
         req.user.id,
         "photo_observation",
         "Useful tree photograph",
@@ -812,13 +820,13 @@ app.post(
       );
       pointsAwarded.push({ label: "Useful tree photograph", points: 15 });
     }
-    const missionsCompleted = addMissionProgress(req.user.id, "register_tree", 1);
+    const missionsCompleted = await addMissionProgress(req.user.id, "register_tree", 1);
     if (photoUrl) {
-      const more = addMissionProgress(req.user.id, "observation", 1);
+      const more = await addMissionProgress(req.user.id, "observation", 1);
       missionsCompleted.push(...more);
     }
-    const newBadges = checkAndAwardBadges(req.user.id);
-    const detail = getTreeDetail(treeId, req.user);
+    const newBadges = await checkAndAwardBadges(req.user.id);
+    const detail = await getTreeDetail(treeId, req.user);
     res.status(201).json({
       tree: detail.tree,
       observationId,
@@ -835,18 +843,18 @@ app.post(
   "/api/trees/:id/observations",
   requireAuth,
   ah(async (req, res) => {
-    const tree = db.prepare("SELECT * FROM trees WHERE id = ?").get(Number(req.params.id));
+    const tree = await db.prepare("SELECT * FROM trees WHERE id = ?").get(Number(req.params.id));
     if (!tree) throw new HttpError(404, "Tree not found.");
     if (!canAccessTree(tree, req.user)) throw new HttpError(403, "You do not have access to this tree.");
-    const analysis = getOwnedAnalysis(req.user.id, req.body?.analysisId);
-    const directPhoto = req.body?.photoUrl ? photoOwnedBy(req.user.id, req.body.photoUrl) : null;
+    const analysis = await getOwnedAnalysis(req.user.id, req.body?.analysisId);
+    const directPhoto = req.body?.photoUrl ? await photoOwnedBy(req.user.id, req.body.photoUrl) : null;
     const photoUrl = analysis?.photo_url || directPhoto || null;
     const notes = text(req.body?.notes, 2000);
     if (!photoUrl && !notes) throw new HttpError(400, "Add a photograph or field note.");
     const aiResult = analysis?.result || null;
     const riskScore = aiResult?.riskScore ?? null;
     const now = nowIso();
-    const obs = db
+    const obs = await db
       .prepare(
         `INSERT INTO observations
           (tree_id, user_id, photo_url, notes, ai_json, ai_mode, risk_score, signs_json, type, created_at)
@@ -870,25 +878,25 @@ app.post(
       const nextStatus = Object.entries({ clear: 0, monitor: 1, warning: 2, inspection: 3 }).find(
         ([, rank]) => rank === nextRank,
       )[0];
-      db.prepare(
+      await db.prepare(
         `UPDATE trees SET risk_score = ?, last_analysis_json = ?, photo_url = ?, monitoring_status = ?,
          updated_at = ? WHERE id = ?`,
       ).run(riskScore, JSON.stringify(aiResult), photoUrl, nextStatus, now, tree.id);
     } else {
-      db.prepare("UPDATE trees SET updated_at = ? WHERE id = ?").run(now, tree.id);
+      await db.prepare("UPDATE trees SET updated_at = ? WHERE id = ?").run(now, tree.id);
     }
 
     const pointsAwarded = [];
     const today = new Date().toISOString().slice(0, 10);
     if (photoUrl) {
-      const alreadyPhoto = db
+      const alreadyPhoto = await db
         .prepare(
           `SELECT 1 FROM points_ledger WHERE user_id = ? AND action = 'photo_observation'
            AND ref_id = ? AND date(created_at) = ?`,
         )
         .get(req.user.id, String(tree.id), today);
       if (!alreadyPhoto) {
-        awardPoints(
+        await awardPoints(
           req.user.id,
           "photo_observation",
           `Useful photograph · ${tree.code}`,
@@ -897,19 +905,19 @@ app.post(
           tree.id,
         );
         pointsAwarded.push({ label: "Useful photograph", points: 15 });
-        const priorObservation = db
+        const priorObservation = await db
           .prepare(
             `SELECT 1 FROM observations WHERE tree_id = ? AND user_id = ? AND date(created_at) < ? LIMIT 1`,
           )
           .get(tree.id, req.user.id, today);
-        const alreadyRevisit = db
+        const alreadyRevisit = await db
           .prepare(
             `SELECT 1 FROM points_ledger WHERE user_id = ? AND action = 'tree_revisit'
              AND ref_id = ? AND date(created_at) = ?`,
           )
           .get(req.user.id, String(tree.id), today);
         if (priorObservation && !alreadyRevisit) {
-          awardPoints(
+          await awardPoints(
             req.user.id,
             "tree_revisit",
             `Revisit · ${tree.code}`,
@@ -918,13 +926,13 @@ app.post(
             tree.id,
           );
           pointsAwarded.push({ label: "Tree revisit", points: 20 });
-          addMissionProgress(req.user.id, "revisit_tree", 1);
+          await addMissionProgress(req.user.id, "revisit_tree", 1);
         }
-        addMissionProgress(req.user.id, "observation", 1);
+        await addMissionProgress(req.user.id, "observation", 1);
       }
     }
-    const newBadges = checkAndAwardBadges(req.user.id);
-    const detail = getTreeDetail(tree.id, req.user);
+    const newBadges = await checkAndAwardBadges(req.user.id);
+    const detail = await getTreeDetail(tree.id, req.user);
     res.status(201).json({
       observation: detail.observations.find((item) => item.id === observationId),
       tree: detail.tree,
@@ -938,27 +946,27 @@ app.post(
   "/api/trees/:id/follow",
   requireAuth,
   ah(async (req, res) => {
-    const tree = db.prepare("SELECT * FROM trees WHERE id = ?").get(Number(req.params.id));
+    const tree = await db.prepare("SELECT * FROM trees WHERE id = ?").get(Number(req.params.id));
     if (!tree) throw new HttpError(404, "Tree not found.");
     if (!canAccessTree(tree, req.user)) throw new HttpError(403, "You do not have access to this tree.");
-    const existing = db
+    const existing = await db
       .prepare("SELECT 1 FROM tree_follows WHERE user_id = ? AND tree_id = ?")
       .get(req.user.id, tree.id);
     if (existing) {
-      db.prepare("DELETE FROM tree_follows WHERE user_id = ? AND tree_id = ?").run(
+      await db.prepare("DELETE FROM tree_follows WHERE user_id = ? AND tree_id = ?").run(
         req.user.id,
         tree.id,
       );
     } else {
-      db.prepare("INSERT INTO tree_follows (user_id, tree_id, created_at) VALUES (?, ?, ?)").run(
+      await db.prepare("INSERT INTO tree_follows (user_id, tree_id, created_at) VALUES (?, ?, ?)").run(
         req.user.id,
         tree.id,
         nowIso(),
       );
     }
-    const count = db
+    const count = (await db
       .prepare("SELECT COUNT(*) AS count FROM tree_follows WHERE tree_id = ?")
-      .get(tree.id).count;
+      .get(tree.id)).count;
     res.json({ followed: !existing, followers: count });
   }),
 );
@@ -967,18 +975,19 @@ app.get(
   "/api/my/trees",
   requireAuth,
   ah(async (req, res) => {
-    const all = getTreeRowsForUser(req.user);
+    const all = await getTreeRowsForUser(req.user);
     const registered = all.filter((tree) => tree.isOwner);
     const following = all.filter((tree) => tree.followed && !tree.isOwner);
-    const reportRows = db
+    const reportRows = await db
       .prepare("SELECT id FROM reports WHERE user_id = ? ORDER BY created_at DESC")
       .all(req.user.id);
-    const reports = reportRows
-      .map((row) => serializeReport(getReportBase(row.id), req.user, { includeUpdates: true }))
+    const reports = (await Promise.all(reportRows.map(async (row) =>
+      serializeReport(await getReportBase(row.id), req.user, { includeUpdates: true }),
+    )))
       .filter(Boolean);
-    const observations = db
+    const observations = (await db
       .prepare("SELECT COUNT(*) AS count FROM observations WHERE user_id = ?")
-      .get(req.user.id).count;
+      .get(req.user.id)).count;
     res.json({
       registered,
       following,
@@ -1014,15 +1023,25 @@ app.post(
   requireAuth,
   aiRateLimit,
   ah(async (req, res) => {
-    const photoUrl = photoOwnedBy(req.user.id, req.body?.photoUrl);
+    const photoUrl = await photoOwnedBy(req.user.id, req.body?.photoUrl);
     if (!photoUrl) throw new HttpError(400, "A photo is required for screening.");
     const notes = text(req.body?.notes, 1200);
     const analysisId = crypto.randomUUID();
-    const relative = photoUrl.replace(/^\/uploads\//, "");
-    const filePath = path.join(UPLOAD_DIR, relative);
-    if (!fs.existsSync(filePath)) throw new HttpError(404, "The uploaded photo could not be found.");
-    const analysis = await analyzeTreePhoto({ photoUrl, notes, analysisId });
-    db.prepare(
+    const uploadRecord = await getOwnedUpload(req.user.id, photoUrl);
+    let fileBuffer;
+    if (uploadRecord.blob_url) {
+      const blob = await get(uploadRecord.blob_url, { access: "private" });
+      if (!blob || blob.statusCode !== 200) {
+        throw new HttpError(404, "The uploaded photo could not be found.");
+      }
+      fileBuffer = Buffer.from(await new Response(blob.stream).arrayBuffer());
+    } else {
+      const filePath = path.join(UPLOAD_DIR, path.basename(photoUrl));
+      if (!fs.existsSync(filePath)) throw new HttpError(404, "The uploaded photo could not be found.");
+      fileBuffer = await fsp.readFile(filePath);
+    }
+    const analysis = await analyzeTreePhoto({ photoUrl, fileBuffer, notes, analysisId });
+    await db.prepare(
       `INSERT INTO analyses (id, user_id, photo_url, result_json, mode, notes, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
     ).run(
@@ -1046,10 +1065,10 @@ app.post(
     if (req.user.role !== "community") {
       throw new HttpError(403, "Community reports are submitted from a community account.");
     }
-    const tree = db.prepare("SELECT * FROM trees WHERE id = ?").get(Number(req.body?.treeId));
+    const tree = await db.prepare("SELECT * FROM trees WHERE id = ?").get(Number(req.body?.treeId));
     if (!tree) throw new HttpError(404, "Tree not found.");
     if (!canAccessTree(tree, req.user)) throw new HttpError(403, "You do not have access to this tree.");
-    const duplicate = db
+    const duplicate = await db
       .prepare(
         `SELECT ticket FROM reports WHERE tree_id = ? AND user_id = ?
          AND status NOT IN ('resolved','action_taken') ORDER BY created_at DESC LIMIT 1`,
@@ -1063,7 +1082,7 @@ app.post(
     }
     let observation = null;
     if (req.body?.observationId) {
-      observation = db
+      observation = await db
         .prepare("SELECT * FROM observations WHERE id = ? AND tree_id = ?")
         .get(Number(req.body.observationId), tree.id);
       if (!observation) throw new HttpError(400, "That observation does not belong to this tree.");
@@ -1073,11 +1092,11 @@ app.post(
         isOrgProfessional(req.user, tree.organization_id);
       if (!canSeeObservation) throw new HttpError(403, "You do not have access to that observation.");
     } else {
-      observation = db
+      observation = await db
         .prepare("SELECT * FROM observations WHERE tree_id = ? ORDER BY created_at DESC LIMIT 1")
         .get(tree.id);
     }
-    const analysis = getOwnedAnalysis(req.user.id, req.body?.analysisId);
+    const analysis = await getOwnedAnalysis(req.user.id, req.body?.analysisId);
     const ai = analysis?.result || parseJson(observation?.ai_json, null);
     const photoUrl = analysis?.photo_url || observation?.photo_url || null;
     const description = requireText(req.body?.description, "Report description", {
@@ -1089,12 +1108,12 @@ app.post(
       text(req.body?.title, 160) ||
       `Possible ash concern · ${tree.code}`;
     const risk = Number(ai?.riskScore) || null;
-    let org = db
+    let org = await db
       .prepare("SELECT * FROM organizations WHERE id = ? AND reports_enabled = 1")
       .get(tree.organization_id);
     let routed = null;
     if (!org) {
-      routed = routeToOrganization(tree.lat, tree.lng);
+      routed = await routeToOrganization(tree.lat, tree.lng);
       org = routed?.org || null;
     } else {
       routed = { org, distance: 0 };
@@ -1106,8 +1125,8 @@ app.post(
     else if (risk >= 4) priority = "normal";
     else priority = "low";
     const now = nowIso();
-    const ticket = nextTicket();
-    const result = db
+    const ticket = await nextTicket();
+    const result = await db
       .prepare(
         `INSERT INTO reports
           (ticket, tree_id, user_id, observation_id, org_id, status, priority, delivery_status, title, description,
@@ -1137,22 +1156,22 @@ app.post(
     let monitoringStatus = tree.monitoring_status;
     if (requestedInspection || risk >= 8) monitoringStatus = "inspection";
     else if (risk >= 4 && treeRank(monitoringStatus) < 2) monitoringStatus = "warning";
-    db.prepare(
+    await db.prepare(
       "UPDATE trees SET review_status = ?, monitoring_status = ?, organization_id = COALESCE(?, organization_id), updated_at = ? WHERE id = ?",
     ).run(reviewStatus, monitoringStatus, org?.id ?? null, now, tree.id);
     if (org) {
-      addReportUpdate(reportId, {
+      await addReportUpdate(reportId, {
         authorName: "AshGuard routing",
         message: `Report received and routed to ${org.name}. The organization covers this tree's location and is accepting reports.`,
         newStatus: "new_report",
       });
-      addReportUpdate(reportId, {
+      await addReportUpdate(reportId, {
         authorName: "AshGuard routing",
         message: `Photographs, location, and the ${ai?.mode === "live" ? "live AI screening" : "labeled demonstration screening"} were attached for professional review.`,
         oldStatus: "new_report",
         newStatus: "new_report",
       });
-      notify(
+      await notify(
         req.user.id,
         "reports",
         "received",
@@ -1160,7 +1179,7 @@ app.post(
         "The report is now in the professional queue. You will receive an update when a professional reviews it.",
         `/trees/${tree.id}?report=${reportId}`,
       );
-      notifyOrganization(
+      await notifyOrganization(
         org.id,
         "reports",
         priority === "urgent" ? "urgent" : "new",
@@ -1169,13 +1188,13 @@ app.post(
         `/pro/reports/${reportId}`,
       );
     } else {
-      addReportUpdate(reportId, {
+      await addReportUpdate(reportId, {
         authorName: "AshGuard routing",
         message:
           "Report saved to the community record. No participating professional organization currently covers this location, so it has not been delivered for professional review.",
         newStatus: "new_report",
       });
-      notify(
+      await notify(
         req.user.id,
         "reports",
         "warning",
@@ -1184,8 +1203,8 @@ app.post(
         `/trees/${tree.id}?report=${reportId}`,
       );
     }
-    checkAndAwardBadges(req.user.id);
-    const report = serializeReport(getReportBase(reportId), req.user, {
+    await checkAndAwardBadges(req.user.id);
+    const report = await serializeReport(await getReportBase(reportId), req.user, {
       includeUpdates: true,
       includeInspection: false,
     });
@@ -1206,11 +1225,12 @@ app.get(
   "/api/reports/mine",
   requireAuth,
   ah(async (req, res) => {
-    const rows = db
+    const rows = await db
       .prepare("SELECT id FROM reports WHERE user_id = ? ORDER BY created_at DESC")
       .all(req.user.id);
-    const reports = rows
-      .map((row) => serializeReport(getReportBase(row.id), req.user, { includeUpdates: true }))
+    const reports = (await Promise.all(rows.map(async (row) =>
+      serializeReport(await getReportBase(row.id), req.user, { includeUpdates: true }),
+    )))
       .filter(Boolean);
     res.json({ reports });
   }),
@@ -1220,12 +1240,12 @@ app.get(
   "/api/reports/:id",
   requireAuth,
   ah(async (req, res) => {
-    const report = getReportBase(Number(req.params.id));
+    const report = await getReportBase(Number(req.params.id));
     if (!report || !canViewReport(report, req.user)) {
       throw new HttpError(404, "Report not found.");
     }
     res.json({
-      report: serializeReport(report, req.user, {
+      report: await serializeReport(report, req.user, {
         includeUpdates: true,
         includeInspection: req.user.role === "professional",
       }),
@@ -1238,50 +1258,51 @@ app.get(
   "/api/dashboard/community",
   requireAuth,
   ah(async (req, res) => {
-    const allTrees = getTreeRowsForUser(req.user);
+    const allTrees = await getTreeRowsForUser(req.user);
     const myTrees = allTrees.filter((tree) => tree.isOwner || tree.followed);
-    const myReportsRows = db
+    const myReportsRows = await db
       .prepare("SELECT id FROM reports WHERE user_id = ? ORDER BY created_at DESC LIMIT 3")
       .all(req.user.id);
-    const myReports = myReportsRows
-      .map((row) => serializeReport(getReportBase(row.id), req.user, { includeUpdates: true }))
+    const myReports = (await Promise.all(myReportsRows.map(async (row) =>
+      serializeReport(await getReportBase(row.id), req.user, { includeUpdates: true }),
+    )))
       .filter(Boolean);
-    const openReports = db
+    const openReports = (await db
       .prepare(
         "SELECT COUNT(*) AS count FROM reports WHERE user_id = ? AND status NOT IN ('resolved','action_taken')",
       )
-      .get(req.user.id).count;
-    const verifiedReviews = db
+      .get(req.user.id)).count;
+    const verifiedReviews = (await db
       .prepare(
         "SELECT COUNT(*) AS count FROM reports WHERE user_id = ? AND status IN ('inspection_needed','under_investigation','confirmed_eab','action_taken','resolved')",
       )
-      .get(req.user.id).count;
-    const observationsThisWeek = db
+      .get(req.user.id)).count;
+    const observationsThisWeek = (await db
       .prepare("SELECT COUNT(*) AS count FROM observations WHERE user_id = ? AND created_at >= ?")
-      .get(req.user.id, new Date(Date.now() - 7 * 86400000).toISOString()).count;
+      .get(req.user.id, new Date(Date.now() - 7 * 86400000).toISOString())).count;
     const community = {
-      trees: db.prepare("SELECT COUNT(*) AS count FROM trees").get().count,
-      observations: db.prepare("SELECT COUNT(*) AS count FROM observations").get().count,
-      confirmed: db.prepare("SELECT COUNT(*) AS count FROM trees WHERE confirmed_eab = 1").get().count,
-      activeReports: db
+      trees: (await db.prepare("SELECT COUNT(*) AS count FROM trees").get()).count,
+      observations: (await db.prepare("SELECT COUNT(*) AS count FROM observations").get()).count,
+      confirmed: (await db.prepare("SELECT COUNT(*) AS count FROM trees WHERE confirmed_eab = 1").get()).count,
+      activeReports: (await db
         .prepare("SELECT COUNT(*) AS count FROM reports WHERE status NOT IN ('resolved','action_taken')")
-        .get().count,
-      restoration: db
+        .get()).count,
+      restoration: (await db
         .prepare(
           "SELECT COALESCE(SUM(CASE WHEN kind = 'native_planting' THEN count ELSE 1 END), 0) AS count FROM restoration_sites",
         )
-        .get().count,
+        .get()).count,
     };
-    const missions = getMissionsForUser(req.user.id);
-    const badges = getBadgesForUser(req.user.id);
-    const challenges = db
+    const missions = await getMissionsForUser(req.user.id);
+    const badges = await getBadgesForUser(req.user.id);
+    const challengeRows = await db
       .prepare("SELECT * FROM challenges WHERE active = 1 ORDER BY id")
-      .all()
-      .map((challenge) => getChallengeProgress(challenge, req.user));
-    const notifications = db
+      .all();
+    const challenges = await Promise.all(challengeRows.map((challenge) => getChallengeProgress(challenge, req.user)));
+    const notificationRows = await db
       .prepare("SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 4")
-      .all(req.user.id)
-      .map((row) => ({
+      .all(req.user.id);
+    const notifications = notificationRows.map((row) => ({
         id: row.id,
         category: row.category,
         kind: row.kind,
@@ -1295,9 +1316,9 @@ app.get(
       .filter((tree) => ["warning", "inspection"].includes(tree.monitoringStatus))
       .sort((a, b) => (b.riskScore || 0) - (a.riskScore || 0))
       .slice(0, 5);
-    const unread = db
+    const unread = (await db
       .prepare("SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND read = 0")
-      .get(req.user.id).count;
+      .get(req.user.id)).count;
     res.json({
       user: sanitizeUser(req.user),
       stats: {
@@ -1307,7 +1328,7 @@ app.get(
         verifiedReviews,
         observationsThisWeek,
         points: req.user.points,
-        streak: getStreak(req.user.id).current,
+        streak: (await getStreak(req.user.id)).current,
         badges: badges.filter((badge) => badge.earned).length,
         unread,
       },
@@ -1329,10 +1350,9 @@ app.get(
   "/api/notifications",
   requireAuth,
   ah(async (req, res) => {
-    const notifications = db
+    const notifications = (await db
       .prepare("SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 60")
-      .all(req.user.id)
-      .map((row) => ({
+      .all(req.user.id)).map((row) => ({
         id: row.id,
         category: row.category,
         kind: row.kind,
@@ -1353,13 +1373,13 @@ app.post(
   "/api/notifications/:id/read",
   requireAuth,
   ah(async (req, res) => {
-    db.prepare("UPDATE notifications SET read = 1 WHERE id = ? AND user_id = ?").run(
+    await db.prepare("UPDATE notifications SET read = 1 WHERE id = ? AND user_id = ?").run(
       Number(req.params.id),
       req.user.id,
     );
-    const unread = db
+    const unread = (await db
       .prepare("SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND read = 0")
-      .get(req.user.id).count;
+      .get(req.user.id)).count;
     res.json({ ok: true, unreadCount: unread });
   }),
 );
@@ -1368,7 +1388,7 @@ app.post(
   "/api/notifications/read-all",
   requireAuth,
   ah(async (req, res) => {
-    db.prepare("UPDATE notifications SET read = 1 WHERE user_id = ?").run(req.user.id);
+    await db.prepare("UPDATE notifications SET read = 1 WHERE user_id = ?").run(req.user.id);
     res.json({ ok: true, unreadCount: 0 });
   }),
 );
@@ -1378,18 +1398,17 @@ app.get(
   "/api/rewards",
   requireAuth,
   ah(async (req, res) => {
-    const streak = getStreak(req.user.id);
-    const missions = getMissionsForUser(req.user.id);
-    const badges = getBadgesForUser(req.user.id);
-    const leaderboards = getLeaderboards();
-    const challenges = db
+    const streak = await getStreak(req.user.id);
+    const missions = await getMissionsForUser(req.user.id);
+    const badges = await getBadgesForUser(req.user.id);
+    const leaderboards = await getLeaderboards();
+    const challengeRows = await db
       .prepare("SELECT * FROM challenges WHERE active = 1 ORDER BY id")
-      .all()
-      .map((challenge) => getChallengeProgress(challenge, req.user));
-    const ledger = db
+      .all();
+    const challenges = await Promise.all(challengeRows.map((challenge) => getChallengeProgress(challenge, req.user)));
+    const ledger = (await db
       .prepare("SELECT * FROM points_ledger WHERE user_id = ? ORDER BY created_at DESC LIMIT 12")
-      .all(req.user.id)
-      .map((row) => ({
+      .all(req.user.id)).map((row) => ({
         id: row.id,
         action: row.action,
         label: row.label,
@@ -1398,11 +1417,11 @@ app.get(
         createdAt: row.created_at,
       }));
     const rank =
-      db
+      (await db
         .prepare(
           "SELECT COUNT(*) + 1 AS rank FROM users WHERE role = 'community' AND points > ?",
         )
-        .get(req.user.points).rank;
+        .get(req.user.points)).rank;
     const activeChallenge = challenges[0] || null;
     res.json({
       points: req.user.points,
@@ -1432,15 +1451,15 @@ app.get(
   "/api/restoration",
   requireAuth,
   ah(async (req, res) => {
-    const sites = db
+    const siteRows = await db
       .prepare(
         `SELECT rs.*, u.name AS creator_name, u.avatar_color AS creator_color,
                 (SELECT COUNT(*) FROM restoration_observations ro WHERE ro.site_id = rs.id) AS observations
          FROM restoration_sites rs LEFT JOIN users u ON u.id = rs.created_by
          ORDER BY rs.created_at DESC`,
       )
-      .all()
-      .map((site) => ({
+      .all();
+    const sites = siteRows.map((site) => ({
         id: site.id,
         siteCode: site.site_code,
         kind: site.kind,
@@ -1457,14 +1476,14 @@ app.get(
         creator: { name: site.creator_name, avatarColor: site.creator_color },
         observations: site.observations,
       }));
-    const growth = db
+    const growthRows = await db
       .prepare(
         `SELECT ro.*, u.name AS user_name, u.avatar_color AS user_color
          FROM restoration_observations ro LEFT JOIN users u ON u.id = ro.user_id
          ORDER BY ro.created_at DESC LIMIT 30`,
       )
-      .all()
-      .map((row) => ({
+      .all();
+    const growth = growthRows.map((row) => ({
         id: row.id,
         siteId: row.site_id,
         user: { name: row.user_name, avatarColor: row.user_color },
@@ -1474,7 +1493,7 @@ app.get(
         notes: row.notes,
         createdAt: row.created_at,
       }));
-    const eventRows = db
+    const eventRows = await db
       .prepare(
         `SELECT e.*, o.name AS organization_name,
                 (SELECT COUNT(*) FROM event_rsvps r WHERE r.event_id = e.id) AS attendees
@@ -1482,10 +1501,9 @@ app.get(
          WHERE e.active = 1 AND e.starts_at >= ? ORDER BY e.starts_at ASC`,
       )
       .all(new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString());
-    const myEvents = db
+    const myEvents = (await db
       .prepare("SELECT event_id FROM event_rsvps WHERE user_id = ?")
-      .all(req.user.id)
-      .map((row) => row.event_id);
+      .all(req.user.id)).map((row) => row.event_id);
     const events = eventRows.map((event) => ({
       id: event.id,
       title: event.title,
@@ -1511,9 +1529,9 @@ app.get(
       restorationObs: growth.length,
       upcomingEvents: events.length,
       joinedEvents: myEvents.length,
-      participants: db
+      participants: (await db
         .prepare("SELECT COUNT(*) AS count FROM event_rsvps")
-        .get().count,
+        .get()).count,
     };
     res.json({ sites, growth, events, summary, aiMode: aiMode() });
   }),
@@ -1534,13 +1552,14 @@ app.post(
     const { lat, lng } = requireCoordinates(req.body?.lat, req.body?.lng);
     const locationLabel = requireText(req.body?.locationLabel, "Location description", { max: 180 });
     const notes = text(req.body?.notes, 2000);
-    const photoUrl = req.body?.photoUrl ? photoOwnedBy(req.user.id, req.body.photoUrl) : null;
+    const photoUrl = req.body?.photoUrl ? await photoOwnedBy(req.user.id, req.body.photoUrl) : null;
     if (!photoUrl) throw new HttpError(400, "Add a photograph of the planting or invasive patch.");
     const plantedOn = req.body?.plantedOn ? text(req.body.plantedOn, 10) : null;
     const now = nowIso();
-    const code = `RST-${String(100 + db.prepare("SELECT COUNT(*) AS c FROM restoration_sites").get().c + 1).padStart(3, "0")}`;
-    const routed = routeToOrganization(lat, lng);
-    const result = db
+    const siteCount = (await db.prepare("SELECT COUNT(*) AS c FROM restoration_sites").get()).c;
+    const code = `RST-${String(100 + siteCount + 1).padStart(3, "0")}`;
+    const routed = await routeToOrganization(lat, lng);
+    const result = await db
       .prepare(
         `INSERT INTO restoration_sites
           (site_code, kind, species, count, lat, lng, location_label, photo_url, notes, status, created_by, organization_id, planted_on, created_at)
@@ -1564,7 +1583,7 @@ app.post(
     const siteId = Number(result.lastInsertRowid);
     const isNative = kind === "native_planting";
     const points = isNative ? 40 : 15;
-    awardPoints(
+    await awardPoints(
       req.user.id,
       isNative ? "restoration_native" : "restoration_invasive",
       isNative ? `Native planting · ${count} tree${count === 1 ? "" : "s"}` : `Invasive species report · ${kind === "buckthorn" ? "buckthorn" : "garlic mustard"}`,
@@ -1572,13 +1591,13 @@ app.post(
       "restoration",
       siteId,
     );
-    const missionsCompleted = addMissionProgress(
+    const missionsCompleted = await addMissionProgress(
       req.user.id,
       isNative ? "restoration_planting" : "invasive_report",
       1,
     );
-    const newBadges = checkAndAwardBadges(req.user.id);
-    notify(
+    const newBadges = await checkAndAwardBadges(req.user.id);
+    await notify(
       req.user.id,
       "community",
       "restoration",
@@ -1605,32 +1624,32 @@ app.post(
   "/api/restoration/sites/:id/observations",
   requireAuth,
   ah(async (req, res) => {
-    const site = db.prepare("SELECT * FROM restoration_sites WHERE id = ?").get(Number(req.params.id));
+    const site = await db.prepare("SELECT * FROM restoration_sites WHERE id = ?").get(Number(req.params.id));
     if (!site) throw new HttpError(404, "Restoration site not found.");
     if (site.kind !== "native_planting") {
       throw new HttpError(400, "Growth checks are available for native planting sites.");
     }
-    const photoUrl = req.body?.photoUrl ? photoOwnedBy(req.user.id, req.body.photoUrl) : null;
+    const photoUrl = req.body?.photoUrl ? await photoOwnedBy(req.user.id, req.body.photoUrl) : null;
     const heightCm = req.body?.heightCm ? requireNumber(req.body.heightCm, "Height", { min: 0, max: 5000 }) : null;
     const health = text(req.body?.health, 20) || "good";
     const notes = text(req.body?.notes, 1200);
     if (!photoUrl && !notes && !heightCm) throw new HttpError(400, "Add a measurement, note, or photo.");
     const now = nowIso();
-    const result = db
+    const result = await db
       .prepare(
         `INSERT INTO restoration_observations (site_id, user_id, photo_url, height_cm, health, notes, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(site.id, req.user.id, photoUrl, heightCm, health, notes, now);
     const today = now.slice(0, 10);
-    const already = db
+    const already = await db
       .prepare(
         "SELECT 1 FROM points_ledger WHERE user_id = ? AND action = 'growth_observation' AND ref_id = ? AND date(created_at) = ?",
       )
       .get(req.user.id, String(site.id), today);
     let points = 0;
     if (!already) {
-      awardPoints(
+      await awardPoints(
         req.user.id,
         "growth_observation",
         `Growth check · ${site.site_code}`,
@@ -1640,8 +1659,8 @@ app.post(
       );
       points = 15;
     }
-    const missionsCompleted = addMissionProgress(req.user.id, "growth_observation", 1);
-    const newBadges = checkAndAwardBadges(req.user.id);
+    const missionsCompleted = await addMissionProgress(req.user.id, "growth_observation", 1);
+    const newBadges = await checkAndAwardBadges(req.user.id);
     res.status(201).json({
       observation: {
         id: Number(result.lastInsertRowid),
@@ -1663,28 +1682,28 @@ app.post(
   "/api/restoration/events/:id/join",
   requireAuth,
   ah(async (req, res) => {
-    const event = db.prepare("SELECT * FROM events WHERE id = ? AND active = 1").get(Number(req.params.id));
+    const event = await db.prepare("SELECT * FROM events WHERE id = ? AND active = 1").get(Number(req.params.id));
     if (!event) throw new HttpError(404, "Event not found.");
     if (new Date(event.starts_at).getTime() < Date.now() - 6 * 60 * 60 * 1000) {
       throw new HttpError(400, "This event has already happened.");
     }
-    const existing = db
+    const existing = await db
       .prepare("SELECT 1 FROM event_rsvps WHERE user_id = ? AND event_id = ?")
       .get(req.user.id, event.id);
     if (existing) {
       return res.json({ joined: true, alreadyJoined: true, pointsAwarded: 0 });
     }
-    const attendees = db
+    const attendees = (await db
       .prepare("SELECT COUNT(*) AS count FROM event_rsvps WHERE event_id = ?")
-      .get(event.id).count;
+      .get(event.id)).count;
     if (attendees >= event.capacity) throw new HttpError(409, "This event is full.");
-    db.prepare("INSERT INTO event_rsvps (user_id, event_id, created_at) VALUES (?, ?, ?)").run(
+    await db.prepare("INSERT INTO event_rsvps (user_id, event_id, created_at) VALUES (?, ?, ?)").run(
       req.user.id,
       event.id,
       nowIso(),
     );
     const points = Number(event.points) || 10;
-    awardPoints(
+    await awardPoints(
       req.user.id,
       "event_attendance",
       `Joined · ${event.title}`,
@@ -1692,9 +1711,9 @@ app.post(
       "event",
       event.id,
     );
-    const missionsCompleted = addMissionProgress(req.user.id, "event_attendance", 1);
-    const newBadges = checkAndAwardBadges(req.user.id);
-    notify(
+    const missionsCompleted = await addMissionProgress(req.user.id, "event_attendance", 1);
+    const newBadges = await checkAndAwardBadges(req.user.id);
+    await notify(
       req.user.id,
       "community",
       "event",
@@ -1720,14 +1739,43 @@ app.post(
   upload.single("photo"),
   ah(async (req, res) => {
     if (!req.file) throw new HttpError(400, "Choose a photograph to upload.");
-    if (!verifyImageSignature(req.file.path)) {
-      await fsp.unlink(req.file.path).catch(() => {});
+    const fileBuffer = req.file.buffer || await fsp.readFile(req.file.path);
+    if (!verifyImageSignature(fileBuffer)) {
+      if (req.file.path) await fsp.unlink(req.file.path).catch(() => {});
       throw new HttpError(400, "That file does not appear to be a valid photo.");
     }
-    const url = `/uploads/${req.file.filename}`;
-    db.prepare(
-      "INSERT INTO uploads (user_id, url, original_name, created_at) VALUES (?, ?, ?, ?)",
-    ).run(req.user.id, url, text(req.file.originalname, 200), nowIso());
+    const extension =
+      req.file.mimetype === "image/png" ? ".png" : req.file.mimetype === "image/webp" ? ".webp" : ".jpg";
+    const filename = req.file.filename || `${crypto.randomUUID()}${extension}`;
+    const url = `/uploads/${filename}`;
+    let blobUrl = null;
+    try {
+      if (process.env.POSTGRES_URL) {
+        const blob = await put(`photos/${filename}`, fileBuffer, {
+          access: "private",
+          addRandomSuffix: false,
+          contentType: req.file.mimetype,
+        });
+        blobUrl = blob.url;
+        await db.prepare(
+          "INSERT INTO uploads (user_id, url, blob_url, original_name, created_at) VALUES (?, ?, ?, ?, ?)",
+        ).run(req.user.id, url, blobUrl, text(req.file.originalname, 200), nowIso());
+      } else {
+        await db.prepare(
+          "INSERT INTO uploads (user_id, url, original_name, created_at) VALUES (?, ?, ?, ?)",
+        ).run(req.user.id, url, text(req.file.originalname, 200), nowIso());
+      }
+    } catch (error) {
+      if (blobUrl) {
+        try {
+          await del(blobUrl);
+        } catch (cleanupError) {
+          console.error("[AshGuard Blob] Failed to remove an orphaned upload:", cleanupError);
+        }
+      }
+      if (req.file.path) await fsp.unlink(req.file.path).catch(() => {});
+      throw error;
+    }
     res.status(201).json({
       url,
       width: req.body?.width ? Number(req.body.width) : null,
@@ -1742,27 +1790,28 @@ app.get(
   requireProfessional,
   ah(async (req, res) => {
     const orgId = req.user.organization_id;
-    const counts = getOrgReportCounts(orgId);
+    const counts = await getOrgReportCounts(orgId);
     const openReports =
       counts.new_report +
       counts.pending_review +
       counts.inspection_needed +
       counts.under_investigation +
       counts.confirmed_eab;
-    const queueIds = db
+    const queueIds = await db
       .prepare(
         `SELECT id FROM reports WHERE org_id = ? AND status NOT IN ('action_taken','resolved')
          ORDER BY CASE priority WHEN 'urgent' THEN 4 WHEN 'high' THEN 3 WHEN 'normal' THEN 2 ELSE 1 END DESC,
          updated_at DESC LIMIT 7`,
       )
       .all(orgId);
-    const queue = queueIds
-      .map((row) => serializeReport(getReportBase(row.id), req.user, { includeUpdates: false }))
+    const queue = (await Promise.all(queueIds.map(async (row) =>
+      serializeReport(await getReportBase(row.id), req.user, { includeUpdates: false }),
+    )))
       .filter(Boolean);
-    const treeIds = getProTreeIds(orgId);
+    const treeIds = await getProTreeIds(orgId);
     const treeCount = treeIds.length;
-    const warningTrees = treeIds.length
-      ? db
+    const warningRows = treeIds.length
+      ? await db
           .prepare(
             `SELECT t.*, u.name AS owner_name, u.avatar_color AS owner_color, o.name AS organization_name
              FROM trees t LEFT JOIN users u ON u.id = t.registered_by
@@ -1771,9 +1820,9 @@ app.get(
              ORDER BY CASE WHEN t.confirmed_eab = 1 THEN 0 ELSE 1 END, t.risk_score DESC LIMIT 5`,
           )
           .all(orgId)
-          .map((tree) => serializeTreeRow(tree, req.user))
       : [];
-    const inspectionRows = db
+    const warningTrees = await Promise.all(warningRows.map((tree) => serializeTreeRow(tree, req.user)));
+    const inspectionRows = await db
       .prepare(
         `SELECT i.*, r.ticket, r.status AS report_status, t.code AS tree_code, t.location_label,
                 p.name AS professional_name
@@ -1785,7 +1834,7 @@ app.get(
          ORDER BY i.scheduled_for ASC LIMIT 5`,
       )
       .all(orgId);
-    const activity = db
+    const activity = await db
       .prepare(
         `SELECT ru.*, r.ticket, r.tree_id, t.code AS tree_code
          FROM report_updates ru JOIN reports r ON r.id = ru.report_id
@@ -1793,7 +1842,7 @@ app.get(
          WHERE r.org_id = ? ORDER BY ru.created_at DESC LIMIT 8`,
       )
       .all(orgId);
-    const team = db
+    const teamRows = await db
       .prepare(
         `SELECT u.id, u.name, u.title, u.avatar_color, u.certified,
                 (SELECT COUNT(*) FROM reports r WHERE r.assigned_to = u.id AND r.status NOT IN ('resolved','action_taken')) AS assigned_open,
@@ -1801,8 +1850,8 @@ app.get(
          FROM users u WHERE u.role = 'professional' AND u.organization_id = ?
          ORDER BY u.name`,
       )
-      .all(orgId)
-      .map((row) => ({
+      .all(orgId);
+    const team = teamRows.map((row) => ({
         id: row.id,
         name: row.name,
         title: row.title,
@@ -1816,15 +1865,15 @@ app.get(
       const date = new Date();
       date.setDate(date.getDate() - i);
       const day = date.toISOString().slice(0, 10);
-      const reportCount = db
+      const reportCount = (await db
         .prepare("SELECT COUNT(*) AS count FROM reports WHERE org_id = ? AND date(created_at) = ?")
-        .get(orgId, day).count;
-      const observationCount = db
+        .get(orgId, day)).count;
+      const observationCount = (await db
         .prepare(
           `SELECT COUNT(*) AS count FROM observations o JOIN trees t ON t.id = o.tree_id
            WHERE t.organization_id = ? AND date(o.created_at) = ?`,
         )
-        .get(orgId, day).count;
+        .get(orgId, day)).count;
       weekly.push({
         day,
         label: date.toLocaleDateString(undefined, { weekday: "short" }),
@@ -1832,14 +1881,14 @@ app.get(
         observations: observationCount,
       });
     }
-    const confirmedThisSeason = db
+    const confirmedThisSeason = (await db
       .prepare(
         "SELECT COUNT(*) AS count FROM trees WHERE organization_id = ? AND confirmed_eab = 1",
       )
-      .get(orgId).count;
-    const completedInspections = db
+      .get(orgId)).count;
+    const completedInspections = (await db
       .prepare("SELECT COUNT(*) AS count FROM inspections WHERE org_id = ? AND status = 'completed'")
-      .get(orgId).count;
+      .get(orgId)).count;
     const upcomingInspections = inspectionRows.map((row) => ({
       id: row.id,
       reportId: row.report_id,
@@ -1852,7 +1901,7 @@ app.get(
       findings: row.findings,
       status: row.status,
     }));
-    const org = getOrganizationProfile(orgId);
+    const org = await getOrganizationProfile(orgId);
     res.json({
       org,
       counts,
@@ -1861,14 +1910,14 @@ app.get(
         treeCount,
         confirmedThisSeason,
         completedInspections,
-        urgent: db
+        urgent: (await db
           .prepare(
             "SELECT COUNT(*) AS count FROM reports WHERE org_id = ? AND priority = 'urgent' AND status NOT IN ('action_taken','resolved')",
           )
-          .get(orgId).count,
-        unread: db
+          .get(orgId)).count,
+        unread: (await db
           .prepare("SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND read = 0")
-          .get(req.user.id).count,
+          .get(req.user.id)).count,
       },
       queue,
       warningTrees,
@@ -1924,17 +1973,16 @@ app.get(
       : req.query.sort === "priority"
         ? "CASE r.priority WHEN 'urgent' THEN 4 WHEN 'high' THEN 3 WHEN 'normal' THEN 2 ELSE 1 END DESC, r.updated_at DESC"
         : "r.updated_at DESC";
-    const rows = db
+    const rows = await db
       .prepare(
         `SELECT r.id FROM reports r JOIN trees t ON t.id = r.tree_id
          WHERE ${conditions.join(" AND ")} ORDER BY ${sort} LIMIT 200`,
       )
       .all(...params);
-    const reports = rows
-      .map((row) => {
-        const report = serializeReport(getReportBase(row.id), req.user, { includeUpdates: false });
+    const reports = (await Promise.all(rows.map(async (row) => {
+        const report = await serializeReport(await getReportBase(row.id), req.user, { includeUpdates: false });
         if (!report) return null;
-        const latest = db
+        const latest = await db
           .prepare("SELECT * FROM report_updates WHERE report_id = ? ORDER BY created_at DESC LIMIT 1")
           .get(report.id);
         return {
@@ -1947,11 +1995,11 @@ app.get(
               }
             : null,
         };
-      })
+      })))
       .filter(Boolean);
     res.json({
       reports,
-      counts: getOrgReportCounts(orgId),
+      counts: await getOrgReportCounts(orgId),
       statuses: reportStatusList(),
       organization: {
         id: req.user.organization_id,
@@ -1965,12 +2013,12 @@ app.get(
   "/api/pro/reports/:id",
   requireProfessional,
   ah(async (req, res) => {
-    const report = getReportBase(Number(req.params.id));
+    const report = await getReportBase(Number(req.params.id));
     if (!report || !isOrgProfessional(req.user, report.org_id)) {
       throw new HttpError(404, "Report not found in your organization's queue.");
     }
     res.json({
-      report: serializeReport(report, req.user, {
+      report: await serializeReport(report, req.user, {
         includeUpdates: true,
         includeInspection: true,
       }),
@@ -1982,7 +2030,7 @@ app.patch(
   "/api/pro/reports/:id",
   requireProfessional,
   ah(async (req, res) => {
-    const report = getReportBase(Number(req.params.id));
+    const report = await getReportBase(Number(req.params.id));
     if (!report || !isOrgProfessional(req.user, report.org_id)) {
       throw new HttpError(404, "Report not found in your organization's queue.");
     }
@@ -1997,7 +2045,7 @@ app.patch(
     if (Object.prototype.hasOwnProperty.call(req.body, "assignedTo")) {
       if (req.body.assignedTo === null || req.body.assignedTo === "") assignedTo = null;
       else {
-        const assignee = db
+        const assignee = await db
           .prepare("SELECT id FROM users WHERE id = ? AND role = 'professional' AND organization_id = ?")
           .get(Number(req.body.assignedTo), req.user.organization_id);
         if (!assignee) throw new HttpError(400, "Assignee must be a professional in your organization.");
@@ -2026,11 +2074,11 @@ app.patch(
     if (!fields.length) throw new HttpError(400, "No changes submitted.");
     fields.push("updated_at = ?");
     values.push(nowIso(), report.id);
-    db.prepare(`UPDATE reports SET ${fields.join(", ")} WHERE id = ?`).run(...values);
+    await db.prepare(`UPDATE reports SET ${fields.join(", ")} WHERE id = ?`).run(...values);
     if (status) {
-      applyStatusToTree(report, status, req.user);
+      await applyStatusToTree(report, status, req.user);
       const note = message || statusUpdateMessage(status, req.user.name);
-      addReportUpdate(report.id, {
+      await addReportUpdate(report.id, {
         authorId: req.user.id,
         authorName: req.user.name,
         authorRole: "professional",
@@ -2039,13 +2087,13 @@ app.patch(
         oldStatus: report.status,
         newStatus: status,
       });
-      notifyReportStatus(report, status, req.user.name);
-      ensureReviewAward(report.id, req.user);
+      await notifyReportStatus(report, status, req.user.name);
+      await ensureReviewAward(report.id, req.user);
     } else if (assignedTo !== undefined) {
       const assigneeName = assignedTo
-        ? db.prepare("SELECT name FROM users WHERE id = ?").get(assignedTo)?.name
+        ? (await db.prepare("SELECT name FROM users WHERE id = ?").get(assignedTo))?.name
         : null;
-      addReportUpdate(report.id, {
+      await addReportUpdate(report.id, {
         authorId: req.user.id,
         authorName: req.user.name,
         authorRole: "professional",
@@ -2054,7 +2102,7 @@ app.patch(
         isPublic: false,
       });
       if (assigneeName && assignedTo !== req.user.id) {
-        notify(
+        await notify(
           assignedTo,
           "reports",
           "assignment",
@@ -2065,7 +2113,7 @@ app.patch(
       }
     }
     if (priority && !status) {
-      addReportUpdate(report.id, {
+      await addReportUpdate(report.id, {
         authorId: req.user.id,
         authorName: req.user.name,
         authorRole: "professional",
@@ -2074,9 +2122,9 @@ app.patch(
         isPublic: false,
       });
     }
-    const updated = getReportBase(report.id);
+    const updated = await getReportBase(report.id);
     res.json({
-      report: serializeReport(updated, req.user, {
+      report: await serializeReport(updated, req.user, {
         includeUpdates: true,
         includeInspection: true,
       }),
@@ -2088,13 +2136,13 @@ app.post(
   "/api/pro/reports/:id/notes",
   requireProfessional,
   ah(async (req, res) => {
-    const report = getReportBase(Number(req.params.id));
+    const report = await getReportBase(Number(req.params.id));
     if (!report || !isOrgProfessional(req.user, report.org_id)) {
       throw new HttpError(404, "Report not found in your organization's queue.");
     }
     const message = requireText(req.body?.message, "Note", { min: 1, max: 3000 });
     const isPublic = bool(req.body?.isPublic);
-    addReportUpdate(report.id, {
+    await addReportUpdate(report.id, {
       authorId: req.user.id,
       authorName: req.user.name,
       authorRole: "professional",
@@ -2102,9 +2150,9 @@ app.post(
       message,
       isPublic,
     });
-    db.prepare("UPDATE reports SET updated_at = ? WHERE id = ?").run(nowIso(), report.id);
+    await db.prepare("UPDATE reports SET updated_at = ? WHERE id = ?").run(nowIso(), report.id);
     if (isPublic) {
-      notify(
+      await notify(
         report.user_id,
         "reports",
         "note",
@@ -2114,7 +2162,7 @@ app.post(
       );
     }
     res.status(201).json({
-      report: serializeReport(getReportBase(report.id), req.user, {
+      report: await serializeReport(await getReportBase(report.id), req.user, {
         includeUpdates: true,
         includeInspection: true,
       }),
@@ -2128,7 +2176,7 @@ app.get(
   requireProfessional,
   ah(async (req, res) => {
     const filter = text(req.query.status, 60);
-    const rows = db
+    const rows = (await db
       .prepare(
         `SELECT i.*, r.ticket, r.status AS report_status, r.title AS report_title, r.user_id AS reporter_id,
                 t.code AS tree_code, t.location_label, t.monitoring_status, t.confirmed_eab,
@@ -2143,8 +2191,7 @@ app.get(
                   CASE WHEN i.status = 'scheduled' THEN i.scheduled_for END ASC,
                   i.completed_at DESC`,
       )
-      .all(req.user.organization_id)
-      .filter((row) => !filter || filter === "all" || row.status === filter);
+      .all(req.user.organization_id)).filter((row) => !filter || filter === "all" || row.status === filter);
     const counts = {
       scheduled: rows.filter((row) => row.status === "scheduled").length,
       completed: rows.filter((row) => row.status === "completed").length,
@@ -2178,7 +2225,7 @@ app.get(
   }),
 );
 
-function completeInspection(report, inspectionId, fields, professional) {
+async function completeInspection(report, inspectionId, fields, professional) {
   const now = nowIso();
   const eabConfirmed = bool(fields.eabConfirmed);
   if (eabConfirmed && !professional.certified) {
@@ -2191,13 +2238,13 @@ function completeInspection(report, inspectionId, fields, professional) {
   const actionsTaken = text(fields.actionsTaken, 3000);
   const internalNotes = text(fields.internalNotes, 3000);
   const followUpDate = fields.followUpDate ? text(fields.followUpDate, 30) : null;
-  db.prepare(
+  await db.prepare(
     `UPDATE inspections SET completed_at = ?, findings = ?, internal_notes = ?, actions_taken = ?,
      eab_confirmed = ?, follow_up_date = ?, status = 'completed', updated_at = ? WHERE id = ?`,
   ).run(now, findings, internalNotes, actionsTaken, eabConfirmed ? 1 : 0, followUpDate, now, inspectionId);
   const nextStatus = eabConfirmed ? "confirmed_eab" : actionsTaken ? "action_taken" : "resolved";
-  const reportBefore = getReportBase(report.id);
-  db.prepare(
+  const reportBefore = await getReportBase(report.id);
+  await db.prepare(
     `UPDATE reports SET status = ?, confirmed_by = ?, confirmed_at = ?, updated_at = ? WHERE id = ?`,
   ).run(
     nextStatus,
@@ -2206,9 +2253,9 @@ function completeInspection(report, inspectionId, fields, professional) {
     now,
     report.id,
   );
-  applyStatusToTree(reportBefore, nextStatus, professional);
+  await applyStatusToTree(reportBefore, nextStatus, professional);
   const summary = `${eabConfirmed ? "EAB confirmed by a certified professional. " : ""}${findings}${actionsTaken ? ` Action recorded: ${actionsTaken}` : ""}`;
-  addReportUpdate(report.id, {
+  await addReportUpdate(report.id, {
     authorId: professional.id,
     authorName: professional.name,
     authorRole: "professional",
@@ -2217,8 +2264,8 @@ function completeInspection(report, inspectionId, fields, professional) {
     oldStatus: reportBefore.status,
     newStatus: nextStatus,
   });
-  ensureReviewAward(report.id, professional);
-  notify(
+  await ensureReviewAward(report.id, professional);
+  await notify(
     reportBefore.user_id,
     "reports",
     eabConfirmed ? "confirmed" : "inspection",
@@ -2228,7 +2275,7 @@ function completeInspection(report, inspectionId, fields, professional) {
     summary.slice(0, 300),
     `/trees/${reportBefore.tree_id}?report=${report.id}`,
   );
-  notifyFollowers(
+  await notifyFollowers(
     reportBefore.tree_id,
     reportBefore.user_id,
     eabConfirmed ? "confirmed" : "inspection",
@@ -2247,14 +2294,14 @@ app.post(
   "/api/pro/reports/:id/inspections",
   requireProfessional,
   ah(async (req, res) => {
-    const report = getReportBase(Number(req.params.id));
+    const report = await getReportBase(Number(req.params.id));
     if (!report || !isOrgProfessional(req.user, report.org_id)) {
       throw new HttpError(404, "Report not found in your organization's queue.");
     }
     const complete = bool(req.body?.complete);
     if (complete) {
       const now = nowIso();
-      const result = db
+      const result = await db
         .prepare(
           `INSERT INTO inspections
             (report_id, tree_id, professional_id, org_id, scheduled_for, completed_at, findings, internal_notes,
@@ -2272,9 +2319,9 @@ app.post(
           now,
         );
       const inspectionId = Number(result.lastInsertRowid);
-      completeInspection(report, inspectionId, req.body, req.user);
+      await completeInspection(report, inspectionId, req.body, req.user);
       return res.status(201).json({
-        report: serializeReport(getReportBase(report.id), req.user, {
+        report: await serializeReport(await getReportBase(report.id), req.user, {
           includeUpdates: true,
           includeInspection: true,
         }),
@@ -2285,7 +2332,7 @@ app.post(
       throw new HttpError(400, "Enter a valid inspection date.");
     }
     const now = nowIso();
-    const result = db
+    const result = await db
       .prepare(
         `INSERT INTO inspections
           (report_id, tree_id, professional_id, org_id, scheduled_for, findings, internal_notes, actions_taken,
@@ -2307,15 +2354,15 @@ app.post(
     const nextStatus = ["new_report", "pending_review"].includes(report.status)
       ? "inspection_needed"
       : report.status;
-    db.prepare("UPDATE reports SET status = ?, assigned_to = COALESCE(assigned_to, ?), updated_at = ? WHERE id = ?").run(
+    await db.prepare("UPDATE reports SET status = ?, assigned_to = COALESCE(assigned_to, ?), updated_at = ? WHERE id = ?").run(
       nextStatus,
       req.user.id,
       now,
       report.id,
     );
-    applyStatusToTree(report, nextStatus, req.user);
+    await applyStatusToTree(report, nextStatus, req.user);
     const when = new Date(scheduledFor).toLocaleString();
-    addReportUpdate(report.id, {
+    await addReportUpdate(report.id, {
       authorId: req.user.id,
       authorName: req.user.name,
       authorRole: "professional",
@@ -2324,7 +2371,7 @@ app.post(
       oldStatus,
       newStatus: nextStatus,
     });
-    notify(
+    await notify(
       report.user_id,
       "reports",
       "inspection",
@@ -2332,14 +2379,14 @@ app.post(
       `${req.user.name} scheduled a site visit for ${when}. Please leave loose bark and wood in place until the inspection.`,
       `/trees/${report.tree_id}?report=${report.id}`,
     );
-    ensureReviewAward(report.id, req.user);
+    await ensureReviewAward(report.id, req.user);
     res.status(201).json({
       inspection: {
         id: inspectionId,
         scheduledFor: new Date(scheduledFor).toISOString(),
         status: "scheduled",
       },
-      report: serializeReport(getReportBase(report.id), req.user, {
+      report: await serializeReport(await getReportBase(report.id), req.user, {
         includeUpdates: true,
         includeInspection: true,
       }),
@@ -2351,7 +2398,7 @@ app.patch(
   "/api/pro/inspections/:id",
   requireProfessional,
   ah(async (req, res) => {
-    const inspection = db
+    const inspection = await db
       .prepare(
         `SELECT i.*, r.user_id AS reporter_id, r.tree_id AS report_tree_id, t.code AS tree_code
          FROM inspections i JOIN reports r ON r.id = i.report_id JOIN trees t ON t.id = i.tree_id
@@ -2365,7 +2412,7 @@ app.patch(
       const findings = text(req.body?.findings, 4000);
       const actionsTaken = text(req.body?.actionsTaken, 3000);
       const internalNotes = text(req.body?.internalNotes, 3000);
-      db.prepare(
+      await db.prepare(
         "UPDATE inspections SET findings = ?, actions_taken = ?, internal_notes = ?, follow_up_date = ?, updated_at = ? WHERE id = ?",
       ).run(
         findings || inspection.findings,
@@ -2378,10 +2425,10 @@ app.patch(
       return res.json({ ok: true, message: "Inspection record updated without changing the confirmed outcome." });
     }
     if (bool(req.body?.complete)) {
-      const report = getReportBase(inspection.report_id);
-      completeInspection(report, inspection.id, req.body, req.user);
+      const report = await getReportBase(inspection.report_id);
+      await completeInspection(report, inspection.id, req.body, req.user);
       return res.json({
-        report: serializeReport(getReportBase(report.id), req.user, {
+        report: await serializeReport(await getReportBase(report.id), req.user, {
           includeUpdates: true,
           includeInspection: true,
         }),
@@ -2393,7 +2440,7 @@ app.patch(
     if (Number.isNaN(new Date(scheduledFor).getTime())) {
       throw new HttpError(400, "Enter a valid inspection date.");
     }
-    db.prepare(
+    await db.prepare(
       "UPDATE inspections SET scheduled_for = ?, internal_notes = ?, updated_at = ? WHERE id = ?",
     ).run(
       new Date(scheduledFor).toISOString(),
@@ -2403,8 +2450,8 @@ app.patch(
       nowIso(),
       inspection.id,
     );
-    const report = getReportBase(inspection.report_id);
-    addReportUpdate(report.id, {
+    const report = await getReportBase(inspection.report_id);
+    await addReportUpdate(report.id, {
       authorId: req.user.id,
       authorName: req.user.name,
       authorRole: "professional",
@@ -2413,7 +2460,7 @@ app.patch(
       oldStatus: report.status,
       newStatus: report.status,
     });
-    notify(
+    await notify(
       report.user_id,
       "reports",
       "inspection",
@@ -2429,7 +2476,7 @@ app.get(
   "/api/pro/trees",
   requireProfessional,
   ah(async (req, res) => {
-    const rows = db
+    const rows = await db
       .prepare(
         `SELECT t.*, u.name AS owner_name, u.avatar_color AS owner_color, o.name AS organization_name
          FROM trees t LEFT JOIN users u ON u.id = t.registered_by
@@ -2437,26 +2484,22 @@ app.get(
          WHERE t.organization_id = ? ORDER BY t.updated_at DESC`,
       )
       .all(req.user.organization_id);
-    const trees = rows.map((tree) => {
-      const reportCounts = db
-        .prepare(
+    const trees = await Promise.all(rows.map(async (tree) => {
+      const [reportCounts, observationCount, latest] = await Promise.all([
+        db.prepare(
           "SELECT COUNT(*) AS total, SUM(CASE WHEN status NOT IN ('resolved','action_taken') THEN 1 ELSE 0 END) AS open FROM reports WHERE tree_id = ?",
-        )
-        .get(tree.id);
-      const observations = db
-        .prepare("SELECT COUNT(*) AS count FROM observations WHERE tree_id = ?")
-        .get(tree.id).count;
-      const latest = db
-        .prepare("SELECT created_at FROM observations WHERE tree_id = ? ORDER BY created_at DESC LIMIT 1")
-        .get(tree.id);
+        ).get(tree.id),
+        db.prepare("SELECT COUNT(*) AS count FROM observations WHERE tree_id = ?").get(tree.id),
+        db.prepare("SELECT created_at FROM observations WHERE tree_id = ? ORDER BY created_at DESC LIMIT 1").get(tree.id),
+      ]);
       return {
-        ...serializeTreeRow(tree, req.user),
+        ...(await serializeTreeRow(tree, req.user)),
         openReports: reportCounts.open || 0,
         totalReports: reportCounts.total || 0,
-        observations,
+        observations: observationCount.count,
         lastObservationAt: latest?.created_at || null,
       };
-    });
+    }));
     res.json({
       trees,
       stats: {
@@ -2480,19 +2523,19 @@ app.get(
       clause = "AND (r.ticket LIKE ? OR t.code LIKE ? OR r.title LIKE ?)";
       params.push(`%${q}%`, `%${q}%`, `%${q}%`);
     }
-    const rows = db
+    const rows = await db
       .prepare(
         `SELECT r.id FROM reports r JOIN trees t ON t.id = r.tree_id
          WHERE r.org_id = ? AND r.status IN ('confirmed_eab','action_taken','resolved') ${clause}
          ORDER BY r.updated_at DESC LIMIT 100`,
       )
       .all(...params);
-    const history = rows.map((row) => {
-      const report = serializeReport(getReportBase(row.id), req.user, {
+    const history = await Promise.all(rows.map(async (row) => {
+      const report = await serializeReport(await getReportBase(row.id), req.user, {
         includeUpdates: true,
         includeInspection: true,
       });
-      const inspection = db
+      const inspection = await db
         .prepare(
           `SELECT i.*, p.name AS professional_name FROM inspections i
            LEFT JOIN users p ON p.id = i.professional_id
@@ -2512,7 +2555,7 @@ app.get(
             }
           : null,
       };
-    });
+    }));
     res.json({ history });
   }),
 );
@@ -2521,7 +2564,7 @@ app.get(
   "/api/pro/organization",
   requireProfessional,
   ah(async (req, res) => {
-    const profile = getOrganizationProfile(req.user.organization_id);
+    const profile = await getOrganizationProfile(req.user.organization_id);
     if (!profile) throw new HttpError(404, "Organization not found.");
     res.json({ organization: profile, canEdit: Boolean(req.user.org_admin) });
   }),
@@ -2531,7 +2574,7 @@ app.patch(
   "/api/pro/organization",
   requireOrgAdmin,
   ah(async (req, res) => {
-    const org = db.prepare("SELECT * FROM organizations WHERE id = ?").get(req.user.organization_id);
+    const org = await db.prepare("SELECT * FROM organizations WHERE id = ?").get(req.user.organization_id);
     if (!org) throw new HttpError(404, "Organization not found.");
     const name = requireText(req.body?.name ?? org.name, "Organization name", { min: 2, max: 160 });
     const kind = text(req.body?.kind, 100) || org.kind;
@@ -2548,7 +2591,7 @@ app.patch(
       req.body?.centerLng ?? org.center_lng,
     );
     const reportsEnabled = bool(req.body?.reportsEnabled ?? Boolean(org.reports_enabled));
-    db.prepare(
+    await db.prepare(
       `UPDATE organizations SET name = ?, kind = ?, service_area = ?, center_lat = ?, center_lng = ?,
        radius_km = ?, contact_email = ?, phone = ?, website = ?, reports_enabled = ? WHERE id = ?`,
     ).run(
@@ -2565,7 +2608,7 @@ app.patch(
       org.id,
     );
     res.json({
-      organization: getOrganizationProfile(org.id),
+      organization: await getOrganizationProfile(org.id),
       canEdit: true,
       message: "Organization settings saved. New reports will use the updated service area.",
     });
@@ -2602,9 +2645,13 @@ app.use((error, _req, res, _next) => {
   return res.status(500).json({ error: "Something went wrong on the server. Please try again." });
 });
 
-app.listen(PORT, () => {
-  console.log(`AshGuard API listening on http://127.0.0.1:${PORT}`);
-  console.log(
-    `AI mode: ${aiMode() === "live" ? "live vision provider configured" : "clearly-labeled demonstration mode"}`,
-  );
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    console.log(`AshGuard API listening on http://127.0.0.1:${PORT}`);
+    console.log(
+      `AI mode: ${aiMode() === "live" ? "live vision provider configured" : "clearly-labeled demonstration mode"}`,
+    );
+  });
+}
+
+export default app;

@@ -26,11 +26,11 @@ function hashToken(token) {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
-export function createSession(userId) {
+export async function createSession(userId) {
   const token = crypto.randomBytes(32).toString("hex");
   const now = new Date();
   const expires = new Date(now.getTime() + SESSION_DAYS * 24 * 60 * 60 * 1000);
-  db.prepare(
+  await db.prepare(
     "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
   ).run(hashToken(token), userId, now.toISOString(), expires.toISOString());
   return token;
@@ -56,9 +56,9 @@ export function clearSessionCookie(res) {
   res.setHeader("Set-Cookie", parts.join("; "));
 }
 
-export function destroySession(req) {
+export async function destroySession(req) {
   if (req.sessionTokenHash) {
-    db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(req.sessionTokenHash);
+    await db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(req.sessionTokenHash);
   }
 }
 
@@ -76,7 +76,7 @@ function parseCookies(header = "") {
   );
 }
 
-export function loadUserRow(userId) {
+export async function loadUserRow(userId) {
   return db
     .prepare(
       `SELECT u.*, o.name AS organization_name, o.kind AS organization_kind,
@@ -117,20 +117,24 @@ export function sanitizeUser(user) {
   };
 }
 
-export function attachUser(req, _res, next) {
+export async function attachUser(req, _res, next) {
   req.user = null;
   req.sessionTokenHash = null;
   const token = parseCookies(req.headers.cookie)[SESSION_COOKIE];
   if (!token) return next();
-  const tokenHash = hashToken(token);
-  const session = db
-    .prepare("SELECT * FROM sessions WHERE token_hash = ? AND expires_at > ?")
-    .get(tokenHash, nowIso());
-  if (!session) return next();
-  const user = loadUserRow(session.user_id);
-  req.user = user || null;
-  req.sessionTokenHash = tokenHash;
-  return next();
+  try {
+    const tokenHash = hashToken(token);
+    const session = await db
+      .prepare("SELECT * FROM sessions WHERE token_hash = ? AND expires_at > ?")
+      .get(tokenHash, nowIso());
+    if (!session) return next();
+    const user = await loadUserRow(session.user_id);
+    req.user = user || null;
+    req.sessionTokenHash = tokenHash;
+    return next();
+  } catch (error) {
+    return next(error);
+  }
 }
 
 export function requireAuth(req, res, next) {

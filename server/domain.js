@@ -117,11 +117,9 @@ export function distanceKm(lat1, lng1, lat2, lng2) {
   return 2 * R * Math.asin(Math.sqrt(a));
 }
 
-export function routeToOrganization(lat, lng) {
-  const orgs = db
-    .prepare("SELECT * FROM organizations WHERE reports_enabled = 1")
-    .all();
-  const candidates = orgs
+export async function routeToOrganization(lat, lng) {
+  const rows = await db.prepare("SELECT * FROM organizations WHERE reports_enabled = 1").all();
+  const candidates = rows
     .map((org) => ({
       org,
       distance: distanceKm(lat, lng, org.center_lat, org.center_lng),
@@ -131,54 +129,55 @@ export function routeToOrganization(lat, lng) {
   return candidates[0] || null;
 }
 
-export function nextTreeCode() {
-  const row = db.prepare("SELECT COUNT(*) AS count FROM trees").get();
+export async function nextTreeCode() {
+  const row = await db.prepare("SELECT COUNT(*) AS count FROM trees").get();
   let candidate = 1101 + Number(row.count);
   for (let i = 0; i < 100; i += 1) {
     const code = `ASH-${candidate + i}`;
-    const exists = db.prepare("SELECT 1 FROM trees WHERE code = ?").get(code);
+    const exists = await db.prepare("SELECT 1 FROM trees WHERE code = ?").get(code);
     if (!exists) return code;
   }
   return `ASH-${Date.now().toString().slice(-6)}`;
 }
 
-export function nextTicket() {
+export async function nextTicket() {
   const year = new Date().getFullYear();
-  const row = db.prepare("SELECT COUNT(*) AS count FROM reports").get();
+  const row = await db.prepare("SELECT COUNT(*) AS count FROM reports").get();
   let candidate = 100 + Number(row.count);
   for (let i = 0; i < 1000; i += 1) {
     const ticket = `RPT-${year}-${String(candidate + i).padStart(4, "0")}`;
-    const exists = db.prepare("SELECT 1 FROM reports WHERE ticket = ?").get(ticket);
+    const exists = await db.prepare("SELECT 1 FROM reports WHERE ticket = ?").get(ticket);
     if (!exists) return ticket;
   }
   return `RPT-${year}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
 }
 
-export function notify(userId, category, kind, title, body, link) {
+export async function notify(userId, category, kind, title, body, link) {
   if (!userId) return;
   const user = db
     .prepare("SELECT notify_reports, notify_missions, notify_community FROM users WHERE id = ?")
     .get(userId);
-  if (!user) return;
-  if (category === "missions" && !user.notify_missions) return;
-  if (category === "community" && !user.notify_community) return;
-  if (category === "reports" && !user.notify_reports) return;
-  db.prepare(
+  const currentUser = await user;
+  if (!currentUser) return;
+  if (category === "missions" && !currentUser.notify_missions) return;
+  if (category === "community" && !currentUser.notify_community) return;
+  if (category === "reports" && !currentUser.notify_reports) return;
+  await db.prepare(
     `INSERT INTO notifications (user_id, category, kind, title, body, link, read, created_at)
      VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
   ).run(userId, category, kind, title, body, link, nowIso());
 }
 
-export function notifyOrganization(orgId, category, kind, title, body, link) {
+export async function notifyOrganization(orgId, category, kind, title, body, link) {
   const pros = db
     .prepare("SELECT id FROM users WHERE role = 'professional' AND organization_id = ?")
     .all(orgId);
-  for (const pro of pros) {
-    notify(pro.id, category, kind, title, body, link);
+  for (const pro of await pros) {
+    await notify(pro.id, category, kind, title, body, link);
   }
 }
 
-export function notifyFollowers(treeId, reporterId, kind, title, body, link) {
+export async function notifyFollowers(treeId, reporterId, kind, title, body, link) {
   const followers = db
     .prepare(
       `SELECT tf.user_id FROM tree_follows tf
@@ -186,43 +185,44 @@ export function notifyFollowers(treeId, reporterId, kind, title, body, link) {
        WHERE tf.tree_id = ? AND tf.user_id != ? AND u.role = 'community'`,
     )
     .all(treeId, reporterId || 0);
-  for (const follower of followers) {
-    notify(follower.user_id, "reports", kind, title, body, link);
+  for (const follower of await followers) {
+    await notify(follower.user_id, "reports", kind, title, body, link);
   }
 }
 
-export function awardPoints(userId, action, label, points, refType = null, refId = null) {
-  db.prepare(
+export async function awardPoints(userId, action, label, points, refType = null, refId = null) {
+  await db.prepare(
     `INSERT INTO points_ledger (user_id, action, label, points, ref_type, ref_id, verified, created_at)
      VALUES (?, ?, ?, ?, ?, ?, 1, ?)`,
   ).run(userId, action, label, points, refType, refId == null ? null : String(refId), nowIso());
-  db.prepare("UPDATE users SET points = points + ? WHERE id = ?").run(points, userId);
-  return db.prepare("SELECT points FROM users WHERE id = ?").get(userId)?.points ?? 0;
+  await db.prepare("UPDATE users SET points = points + ? WHERE id = ?").run(points, userId);
+  return (await db.prepare("SELECT points FROM users WHERE id = ?").get(userId))?.points ?? 0;
 }
 
-export function addMissionProgress(userId, actionKey, amount = 1) {
+export async function addMissionProgress(userId, actionKey, amount = 1) {
   const missions = db
     .prepare("SELECT * FROM missions WHERE action_key = ? AND active = 1")
     .all(actionKey);
   const completed = [];
-  for (const mission of missions) {
+  for (const mission of await missions) {
     let progressRow = db
       .prepare("SELECT * FROM mission_progress WHERE user_id = ? AND mission_id = ?")
       .get(userId, mission.id);
+    progressRow = await progressRow;
     if (progressRow?.completed_at) continue;
     if (!progressRow) {
-      db.prepare(
+      await db.prepare(
         "INSERT INTO mission_progress (user_id, mission_id, progress, completed_at) VALUES (?, ?, 0, NULL)",
       ).run(userId, mission.id);
       progressRow = { progress: 0, completed_at: null };
     }
     const nextProgress = Math.min(mission.target, Number(progressRow.progress) + amount);
     if (nextProgress >= mission.target) {
-      db.prepare(
+      await db.prepare(
         "UPDATE mission_progress SET progress = ?, completed_at = ? WHERE user_id = ? AND mission_id = ?",
       ).run(mission.target, nowIso(), userId, mission.id);
       if (mission.points > 0) {
-        awardPoints(
+        await awardPoints(
           userId,
           "mission_bonus",
           `Mission complete · ${mission.title}`,
@@ -231,7 +231,7 @@ export function addMissionProgress(userId, actionKey, amount = 1) {
           mission.key,
         );
       }
-      notify(
+      await notify(
         userId,
         "missions",
         "mission",
@@ -241,7 +241,7 @@ export function addMissionProgress(userId, actionKey, amount = 1) {
       );
       completed.push({ key: mission.key, title: mission.title, points: mission.points });
     } else {
-      db.prepare(
+      await db.prepare(
         "UPDATE mission_progress SET progress = ? WHERE user_id = ? AND mission_id = ?",
       ).run(nextProgress, userId, mission.id);
     }
@@ -250,64 +250,64 @@ export function addMissionProgress(userId, actionKey, amount = 1) {
 }
 
 const BADGE_CHECKS = {
-  explorer: (userId) => {
-    const row = db
+  explorer: async (userId) => {
+    const row = await db
       .prepare("SELECT COUNT(*) AS count FROM trees WHERE registered_by = ?")
       .get(userId);
     return row.count >= 1;
   },
-  detective: (userId) => {
-    const row = db
+  detective: async (userId) => {
+    const row = await db
       .prepare(
         "SELECT COUNT(*) AS count FROM reports WHERE user_id = ? AND status IN ('inspection_needed','under_investigation','confirmed_eab','action_taken','resolved')",
       )
       .get(userId);
     return row.count >= 1;
   },
-  guardian: (userId) => {
-    const row = db
+  guardian: async (userId) => {
+    const row = await db
       .prepare("SELECT COUNT(*) AS count FROM observations WHERE user_id = ? AND photo_url IS NOT NULL")
       .get(userId);
     return row.count >= 5;
   },
-  protector: (userId) => {
-    const row = db
+  protector: async (userId) => {
+    const row = await db
       .prepare("SELECT COUNT(DISTINCT tree_id) AS count FROM observations WHERE user_id = ?")
       .get(userId);
     return row.count >= 5;
   },
-  biodiversity: (userId) => {
-    const sites = db
+  biodiversity: async (userId) => {
+    const sites = (await db
       .prepare("SELECT COUNT(*) AS count FROM restoration_sites WHERE created_by = ?")
-      .get(userId).count;
-    const growth = db
+      .get(userId)).count;
+    const growth = (await db
       .prepare("SELECT COUNT(*) AS count FROM restoration_observations WHERE user_id = ?")
-      .get(userId).count;
-    const rsvps = db
+      .get(userId)).count;
+    const rsvps = (await db
       .prepare("SELECT COUNT(*) AS count FROM event_rsvps WHERE user_id = ?")
-      .get(userId).count;
+      .get(userId)).count;
     return sites + growth + rsvps >= 1;
   },
 };
 
-export function checkAndAwardBadges(userId) {
-  const badges = db.prepare("SELECT * FROM badges ORDER BY sort_order").all();
+export async function checkAndAwardBadges(userId) {
+  const badges = await db.prepare("SELECT * FROM badges ORDER BY sort_order").all();
   const owned = new Set(
-    db
+    (await db
       .prepare("SELECT badge_id FROM user_badges WHERE user_id = ?")
       .all(userId)
-      .map((row) => row.badge_id),
+    ).map((row) => row.badge_id),
   );
   const newlyAwarded = [];
   for (const badge of badges) {
     if (owned.has(badge.id)) continue;
     const check = BADGE_CHECKS[badge.key];
     if (!check) continue;
-    if (check(userId)) {
-      db.prepare(
+    if (await check(userId)) {
+      await db.prepare(
         "INSERT OR IGNORE INTO user_badges (user_id, badge_id, awarded_at) VALUES (?, ?, ?)",
       ).run(userId, badge.id, nowIso());
-      notify(
+      await notify(
         userId,
         "missions",
         "badge",
@@ -321,14 +321,15 @@ export function checkAndAwardBadges(userId) {
   return newlyAwarded;
 }
 
-export function getStreak(userId) {
+export async function getStreak(userId) {
   const rows = db
     .prepare(
       `SELECT DISTINCT date(created_at) AS day FROM points_ledger
        WHERE user_id = ? ORDER BY day DESC`,
     )
     .all(userId);
-  const days = rows.map((row) => row.day);
+  const ledgerRows = await rows;
+  const days = ledgerRows.map((row) => row.day);
   if (!days.length) return { current: 0, longest: 0, activeToday: false, days };
   const today = new Date();
   const fmt = (date) => date.toISOString().slice(0, 10);
@@ -371,14 +372,14 @@ export function deriveMonitoringStatus(riskScore, signs, requestedInspection = f
   return "monitor";
 }
 
-export function getVisibleReportUpdateIds(reportId, viewer) {
+export async function getVisibleReportUpdateIds(reportId, viewer) {
   if (viewer?.role === "professional") {
-    const report = db.prepare("SELECT org_id FROM reports WHERE id = ?").get(reportId);
+    const report = await db.prepare("SELECT org_id FROM reports WHERE id = ?").get(reportId);
     if (report && Number(report.org_id) === Number(viewer.organization_id)) {
       return { canViewAll: true, canView: true };
     }
   }
-  const report = db.prepare("SELECT user_id FROM reports WHERE id = ?").get(reportId);
+  const report = await db.prepare("SELECT user_id FROM reports WHERE id = ?").get(reportId);
   return { canViewAll: false, canView: Boolean(report && report.user_id === viewer?.id) };
 }
 
@@ -415,7 +416,7 @@ function publicTreeLocation(tree, user, opts = {}) {
   };
 }
 
-export function serializeTreeRow(tree, user, opts = {}) {
+export async function serializeTreeRow(tree, user, opts = {}) {
   const location = publicTreeLocation(tree, user, opts);
   const status = TREE_STATUSES[tree.monitoring_status] || TREE_STATUSES.clear;
   const isOwner = tree.registered_by === user?.id;
@@ -423,12 +424,12 @@ export function serializeTreeRow(tree, user, opts = {}) {
     user?.role === "professional" &&
     Number(tree.organization_id) === Number(user.organization_id);
   const canSeePrivatePhotos = tree.privacy === "public" || isOwner || isOrgPro || opts.professionalView;
-  const followers = db
+  const followers = (await db
     .prepare("SELECT COUNT(*) AS count FROM tree_follows WHERE tree_id = ?")
-    .get(tree.id).count;
+    .get(tree.id)).count;
   const followed = user
     ? Boolean(
-        db
+        await db
           .prepare("SELECT 1 FROM tree_follows WHERE user_id = ? AND tree_id = ?")
           .get(user.id, tree.id),
       )
@@ -438,6 +439,7 @@ export function serializeTreeRow(tree, user, opts = {}) {
       "SELECT created_at FROM observations WHERE tree_id = ? ORDER BY created_at DESC LIMIT 1",
     )
     .get(tree.id);
+  const latestObservation = await latest;
   return {
     id: tree.id,
     code: tree.code,
@@ -471,12 +473,12 @@ export function serializeTreeRow(tree, user, opts = {}) {
     followers,
     followed,
     isOwner,
-    latestObservationAt: latest?.created_at || null,
+    latestObservationAt: latestObservation?.created_at || null,
   };
 }
 
-export function getTreeRowsForUser(user, opts = {}) {
-  return db
+export async function getTreeRowsForUser(user, opts = {}) {
+  const trees = await db
     .prepare(
       `SELECT t.*, u.name AS owner_name, u.avatar_color AS owner_color, o.name AS organization_name
        FROM trees t
@@ -484,11 +486,11 @@ export function getTreeRowsForUser(user, opts = {}) {
        LEFT JOIN organizations o ON o.id = t.organization_id
        ORDER BY t.updated_at DESC`,
     )
-    .all()
-    .map((tree) => serializeTreeRow(tree, user, opts));
+    .all();
+  return Promise.all(trees.map((tree) => serializeTreeRow(tree, user, opts)));
 }
 
-export function getReportBase(reportId) {
+export async function getReportBase(reportId) {
   return db
     .prepare(
       `SELECT r.*, t.code AS tree_code, t.species, t.common_name, t.monitoring_status, t.confirmed_eab,
@@ -510,14 +512,14 @@ export function getReportBase(reportId) {
     .get(reportId);
 }
 
-export function serializeReport(report, viewer, { includeUpdates = true, includeInspection = false } = {}) {
+export async function serializeReport(report, viewer, { includeUpdates = true, includeInspection = false } = {}) {
   if (!report) return null;
   const isProfessional =
     viewer?.role === "professional" &&
     Number(report.org_id) === Number(viewer.organization_id);
   const canView = report.user_id === viewer?.id || isProfessional;
   const updates = includeUpdates
-    ? db
+    ? await db
         .prepare(
           `SELECT * FROM report_updates
            WHERE report_id = ? ${isProfessional ? "" : "AND is_public = 1"}
@@ -526,7 +528,7 @@ export function serializeReport(report, viewer, { includeUpdates = true, include
         .all(report.id)
     : [];
   const inspections = includeInspection
-    ? db
+    ? await db
         .prepare(
           `SELECT i.*, p.name AS professional_name
            FROM inspections i LEFT JOIN users p ON p.id = i.professional_id
@@ -602,8 +604,8 @@ export function serializeReport(report, viewer, { includeUpdates = true, include
   };
 }
 
-export function getTreeDetail(treeId, user) {
-  const tree = db
+export async function getTreeDetail(treeId, user) {
+  const tree = await db
     .prepare(
       `SELECT t.*, u.name AS owner_name, u.avatar_color AS owner_color, o.name AS organization_name
        FROM trees t
@@ -613,20 +615,20 @@ export function getTreeDetail(treeId, user) {
     )
     .get(treeId);
   if (!tree) return null;
-  const treeView = serializeTreeRow(tree, user);
+  const treeView = await serializeTreeRow(tree, user);
   const canSeePrivatePhotos =
     tree.privacy === "public" ||
     tree.registered_by === user?.id ||
     (user?.role === "professional" &&
       Number(tree.organization_id) === Number(user.organization_id));
-  const observations = db
+  const observations = await db
     .prepare(
       `SELECT o.*, u.name AS user_name, u.avatar_color AS user_color
        FROM observations o JOIN users u ON u.id = o.user_id
        WHERE o.tree_id = ? ORDER BY o.created_at DESC`,
     )
-    .all(tree.id)
-    .map((observation) => ({
+    .all(tree.id);
+  const serializedObservations = observations.map((observation) => ({
       id: observation.id,
       treeId: observation.tree_id,
       user: {
@@ -643,7 +645,7 @@ export function getTreeDetail(treeId, user) {
       type: observation.type,
       createdAt: observation.created_at,
     }));
-  const allReports = db
+  const reportRows = await db
     .prepare(
       `SELECT r.*, t.code AS tree_code, t.species, t.common_name, t.monitoring_status, t.confirmed_eab,
               t.privacy, t.location_label, o.name AS organization_name,
@@ -658,14 +660,17 @@ export function getTreeDetail(treeId, user) {
        LEFT JOIN teams team ON team.id = reporter.team_id
        WHERE r.tree_id = ? ORDER BY r.created_at DESC`,
     )
-    .all(tree.id)
-    .filter((report) => canViewReport(report, user))
-    .map((report) => serializeReport(report, user, { includeUpdates: true }));
+    .all(tree.id);
+  const allReports = await Promise.all(
+    reportRows
+      .filter((report) => canViewReport(report, user))
+      .map((report) => serializeReport(report, user, { includeUpdates: true })),
+  );
   const isOrgPro =
     user?.role === "professional" &&
     Number(tree.organization_id) === Number(user.organization_id);
   const inspectionRows = isOrgPro
-    ? db
+    ? await db
         .prepare(
           `SELECT i.*, p.name AS professional_name FROM inspections i
            LEFT JOIN users p ON p.id = i.professional_id
@@ -675,7 +680,7 @@ export function getTreeDetail(treeId, user) {
     : [];
   return {
     tree: treeView,
-    observations,
+    observations: serializedObservations,
     reports: allReports,
     inspections: inspectionRows.map((inspection) => ({
       id: inspection.id,
@@ -697,121 +702,120 @@ export function getTreeDetail(treeId, user) {
   };
 }
 
-export function getChallengeProgress(challenge, user) {
+export async function getChallengeProgress(challenge, user) {
   const userId = user?.id;
   const starts = new Date(challenge.starts_at).toISOString();
   const ends = new Date(challenge.ends_at).toISOString();
   const metric = challenge.metric;
 
-  const countForUser = () => {
+  const countForUser = async () => {
     if (!userId) return 0;
     if (metric === "observations") {
-      return db
+      return (await db
         .prepare(
           "SELECT COUNT(*) AS count FROM observations WHERE user_id = ? AND created_at BETWEEN ? AND ?",
         )
-        .get(userId, starts, ends).count;
+        .get(userId, starts, ends)).count;
     }
     if (metric === "reports") {
-      return db
+      return (await db
         .prepare(
           "SELECT COUNT(*) AS count FROM reports WHERE user_id = ? AND created_at BETWEEN ? AND ?",
         )
-        .get(userId, starts, ends).count;
+        .get(userId, starts, ends)).count;
     }
     if (metric === "trees") {
-      return db
+      return (await db
         .prepare(
           "SELECT COUNT(*) AS count FROM trees WHERE registered_by = ? AND created_at BETWEEN ? AND ?",
         )
-        .get(userId, starts, ends).count;
+        .get(userId, starts, ends)).count;
     }
     if (metric === "restoration") {
-      const sites = db
+      const sites = (await db
         .prepare(
           "SELECT COUNT(*) AS count FROM restoration_sites WHERE created_by = ? AND created_at BETWEEN ? AND ?",
         )
-        .get(userId, starts, ends).count;
-      const growth = db
+        .get(userId, starts, ends)).count;
+      const growth = (await db
         .prepare(
           "SELECT COUNT(*) AS count FROM restoration_observations WHERE user_id = ? AND created_at BETWEEN ? AND ?",
         )
-        .get(userId, starts, ends).count;
+        .get(userId, starts, ends)).count;
       return sites + growth;
     }
     if (metric === "points") {
-      return db
+      return (await db
         .prepare(
           "SELECT COALESCE(SUM(points),0) AS count FROM points_ledger WHERE user_id = ? AND created_at BETWEEN ? AND ?",
         )
-        .get(userId, starts, ends).count;
+        .get(userId, starts, ends)).count;
     }
     return 0;
   };
 
-  const countOverall = () => {
+  const countOverall = async () => {
     if (metric === "observations") {
-      return db
+      return (await db
         .prepare(
           "SELECT COUNT(*) AS count FROM observations WHERE created_at BETWEEN ? AND ?",
         )
-        .get(starts, ends).count;
+        .get(starts, ends)).count;
     }
     if (metric === "reports") {
-      return db
+      return (await db
         .prepare("SELECT COUNT(*) AS count FROM reports WHERE created_at BETWEEN ? AND ?")
-        .get(starts, ends).count;
+        .get(starts, ends)).count;
     }
     if (metric === "trees") {
-      return db
+      return (await db
         .prepare("SELECT COUNT(*) AS count FROM trees WHERE created_at BETWEEN ? AND ?")
-        .get(starts, ends).count;
+        .get(starts, ends)).count;
     }
     if (metric === "restoration") {
-      const sites = db
+      const sites = (await db
         .prepare(
           "SELECT COUNT(*) AS count FROM restoration_sites WHERE created_at BETWEEN ? AND ?",
         )
-        .get(starts, ends).count;
-      const growth = db
+        .get(starts, ends)).count;
+      const growth = (await db
         .prepare(
           "SELECT COUNT(*) AS count FROM restoration_observations WHERE created_at BETWEEN ? AND ?",
         )
-        .get(starts, ends).count;
+        .get(starts, ends)).count;
       return sites + growth;
     }
     if (metric === "points") {
-      return db
+      return (await db
         .prepare(
           "SELECT COALESCE(SUM(points),0) AS count FROM points_ledger WHERE created_at BETWEEN ? AND ?",
         )
-        .get(starts, ends).count;
+        .get(starts, ends)).count;
     }
     return 0;
   };
 
-  let userProgress = countForUser();
+  let userProgress = await countForUser();
   let teamProgress = null;
   if (challenge.type === "school" && user?.team_id) {
-    const members = db
+    const members = await db
       .prepare("SELECT id FROM users WHERE team_id = ? AND role = 'community'")
       .all(user.team_id);
-    teamProgress = members.reduce((sum, member) => {
-      if (metric === "points") {
-        return (
-          sum +
-          db
-            .prepare("SELECT COALESCE(points,0) AS p FROM users WHERE id = ?")
-            .get(member.id).p
-        );
-      }
-      return sum;
-    }, 0);
+    if (metric === "points") {
+      const memberPoints = await Promise.all(
+        members.map((member) =>
+          db.prepare("SELECT COALESCE(points,0) AS p FROM users WHERE id = ?").get(member.id),
+        ),
+      );
+      teamProgress = memberPoints.reduce((sum, row) => sum + Number(row.p), 0);
+    } else {
+      teamProgress = 0;
+    }
     userProgress = teamProgress;
   } else if (challenge.type === "school" && metric === "points") {
-    const communityPoints = db
+    const communityPoints = (await db
       .prepare("SELECT COALESCE(SUM(points),0) AS count FROM users WHERE role = 'community'")
-      .get().count;
+      .get()).count;
     userProgress = communityPoints;
   }
 
@@ -826,24 +830,24 @@ export function getChallengeProgress(challenge, user) {
     endsAt: challenge.ends_at,
     rewardPoints: challenge.reward_points,
     userProgress,
-    overallProgress: countOverall(),
+    overallProgress: await countOverall(),
     percent: Math.min(100, Math.round((userProgress / challenge.goal) * 100)),
   };
 }
 
-export function getLeaderboards() {
-  const people = db
+export async function getLeaderboards() {
+  const peopleRows = await db
     .prepare(
       `SELECT u.id, u.name, u.points, u.avatar_color, u.team_id, t.name AS team_name
        FROM users u LEFT JOIN teams t ON t.id = u.team_id
        WHERE u.role = 'community'
        ORDER BY u.points DESC, u.name ASC LIMIT 10`,
     )
-    .all()
-    .map((row, index) => {
-      const badges = db
+    .all();
+  const people = await Promise.all(peopleRows.map(async (row, index) => {
+      const badgeCount = (await db
         .prepare("SELECT COUNT(*) AS count FROM user_badges WHERE user_id = ?")
-        .get(row.id).count;
+        .get(row.id)).count;
       return {
         rank: index + 1,
         id: row.id,
@@ -851,10 +855,10 @@ export function getLeaderboards() {
         points: row.points,
         avatarColor: row.avatar_color,
         teamName: row.team_name,
-        badgeCount: badges,
+        badgeCount,
       };
-    });
-  const teams = db
+    }));
+  const teamsRows = await db
     .prepare(
       `SELECT t.id, t.name, t.school, t.color,
               COUNT(u.id) AS members,
@@ -863,12 +867,13 @@ export function getLeaderboards() {
        GROUP BY t.id ORDER BY points DESC`,
     )
     .all()
-    .map((row, index) => ({ ...row, rank: index + 1 }));
+    ;
+  const teams = teamsRows.map((row, index) => ({ ...row, rank: index + 1 }));
   return { people, teams };
 }
 
-export function getMissionsForUser(userId) {
-  const rows = db
+export async function getMissionsForUser(userId) {
+  const rows = await db
     .prepare(
       `SELECT m.*, mp.progress, mp.completed_at
        FROM missions m
@@ -894,15 +899,15 @@ export function getMissionsForUser(userId) {
   }));
 }
 
-export function getBadgesForUser(userId) {
-  return db
+export async function getBadgesForUser(userId) {
+  const badges = await db
     .prepare(
       `SELECT b.*, ub.awarded_at
        FROM badges b LEFT JOIN user_badges ub ON ub.badge_id = b.id AND ub.user_id = ?
        ORDER BY b.sort_order`,
     )
-    .all(userId)
-    .map((badge) => ({
+    .all(userId);
+  return badges.map((badge) => ({
       id: badge.id,
       key: badge.key,
       name: badge.name,
@@ -929,15 +934,15 @@ export function sanitizeAdminUser(user) {
   };
 }
 
-export function getOrganizationProfile(orgId) {
-  const org = db.prepare("SELECT * FROM organizations WHERE id = ?").get(orgId);
+export async function getOrganizationProfile(orgId) {
+  const org = await db.prepare("SELECT * FROM organizations WHERE id = ?").get(orgId);
   if (!org) return null;
-  const team = db
+  const teamRows = await db
     .prepare(
       "SELECT id, name, email, title, certified, org_admin, avatar_color FROM users WHERE role = 'professional' AND organization_id = ? ORDER BY org_admin DESC, name",
     )
-    .all(orgId)
-    .map((member) => ({
+    .all(orgId);
+  const team = teamRows.map((member) => ({
       id: member.id,
       name: member.name,
       email: member.email,
@@ -946,20 +951,25 @@ export function getOrganizationProfile(orgId) {
       orgAdmin: Boolean(member.org_admin),
       avatarColor: member.avatar_color,
     }));
-  const stats = {
-    trees: db.prepare("SELECT COUNT(*) AS count FROM trees WHERE organization_id = ?").get(orgId)
-      .count,
-    openReports: db
+  const [trees, openReports, confirmed, completedInspections] = await Promise.all([
+    db.prepare("SELECT COUNT(*) AS count FROM trees WHERE organization_id = ?").get(orgId),
+    db
       .prepare(
         "SELECT COUNT(*) AS count FROM reports WHERE org_id = ? AND status NOT IN ('action_taken','resolved')",
       )
-      .get(orgId).count,
-    confirmed: db
+      .get(orgId),
+    db
       .prepare("SELECT COUNT(*) AS count FROM trees WHERE organization_id = ? AND confirmed_eab = 1")
-      .get(orgId).count,
-    completedInspections: db
+      .get(orgId),
+    db
       .prepare("SELECT COUNT(*) AS count FROM inspections WHERE org_id = ? AND status = 'completed'")
-      .get(orgId).count,
+      .get(orgId),
+  ]);
+  const stats = {
+    trees: trees.count,
+    openReports: openReports.count,
+    confirmed: confirmed.count,
+    completedInspections: completedInspections.count,
   };
   return {
     id: org.id,
