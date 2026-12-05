@@ -333,7 +333,7 @@ Copy `.env.example` to `.env` if you want to override defaults.
 | `DATABASE_PATH` | `data/ashguard.db` | Alternate SQLite file; relative paths resolve from the project root |
 | `COOKIE_SECURE` | `false` | Set to `true` behind HTTPS |
 | `GEMINI_API_KEY` | unset | Enables server-side Google Gemini image screening; takes precedence over `AI_API_KEY` |
-| `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini vision model name |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini vision model name |
 | `AI_API_KEY` | unset | Enables live screening through an OpenAI-compatible provider when Gemini is not configured |
 | `AI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible endpoint |
 | `AI_MODEL` | `gpt-4.1-mini` | Vision model name |
