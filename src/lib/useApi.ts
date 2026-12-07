@@ -1,29 +1,53 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { Dispatch, SetStateAction } from "react";
 import { api, errorMessage } from "../api";
 
+interface ApiDataState<T> {
+  path: string | null;
+  data: T | null;
+  loading: boolean;
+  error: string | null;
+}
+
 export function useApiData<T>(path: string | null) {
-  const [data, setData] = useState<T | null>(null);
-  const [loading, setLoading] = useState(Boolean(path));
-  const [error, setError] = useState<string | null>(null);
+  const [state, setState] = useState<ApiDataState<T>>(() => ({
+    path,
+    data: null,
+    loading: Boolean(path),
+    error: null,
+  }));
   const requestId = useRef(0);
 
   const reload = useCallback(async () => {
     if (!path) {
-      setLoading(false);
+      setState({ path: null, data: null, loading: false, error: null });
       return null;
     }
+
     const id = ++requestId.current;
-    setLoading(true);
-    setError(null);
+    setState((current) => ({
+      path,
+      data: current.path === path ? current.data : null,
+      loading: true,
+      error: null,
+    }));
+
     try {
       const result = await api.get<T>(path);
-      if (id === requestId.current) setData(result);
+      if (id === requestId.current) {
+        setState({ path, data: result, loading: false, error: null });
+      }
       return result;
     } catch (err) {
-      if (id === requestId.current) setError(errorMessage(err));
+      if (id === requestId.current) {
+        setState((current) => ({
+          path,
+          data: current.path === path ? current.data : null,
+          loading: false,
+          error: errorMessage(err),
+        }));
+      }
       return null;
-    } finally {
-      if (id === requestId.current) setLoading(false);
     }
   }, [path]);
 
@@ -34,7 +58,29 @@ export function useApiData<T>(path: string | null) {
     };
   }, [reload]);
 
-  return { data, loading, error, reload, setData };
+  const setData = useCallback<Dispatch<SetStateAction<T | null>>>((value) => {
+    if (!path) return;
+    setState((current) => {
+      const currentData = current.path === path ? current.data : null;
+      return {
+        path,
+        data: typeof value === "function"
+          ? (value as (previous: T | null) => T | null)(currentData)
+          : value,
+        loading: false,
+        error: null,
+      };
+    });
+  }, [path]);
+
+  const stateMatchesPath = state.path === path;
+  return {
+    data: path && stateMatchesPath ? state.data : null,
+    loading: Boolean(path) && (!stateMatchesPath || state.loading),
+    error: path && stateMatchesPath ? state.error : null,
+    reload,
+    setData,
+  };
 }
 
 export function useDocumentTitle(title: string | null | undefined) {

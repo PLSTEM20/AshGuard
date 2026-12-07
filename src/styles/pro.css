@@ -6382,12 +6382,17 @@
 
   .pro-filter-tab {
     padding-inline: 11px;
+    min-height: 40px;
   }
 
   .pro-inbox-row {
     grid-template-columns: 58px minmax(0, 1fr);
     gap: 10px;
     padding: 11px 12px 11px 16px;
+  }
+
+  .pro-detail-side {
+    order: -1;
   }
 
   .pro-inbox-face {
@@ -6949,10 +6954,12 @@
 
   .pro-inbox-meta {
     gap: 2px 8px;
+    font-size: 0.68rem;
   }
 
   .pro-inbox-latest {
     -webkit-line-clamp: 2;
+    font-size: 0.72rem;
   }
 
   .pro-inbox-side {
@@ -7212,7 +7219,22 @@
   }
 
   .pro-report-description {
-    font-size: 0.74rem;
+    font-size: 0.84rem;
+    line-height: 1.55;
+  }
+
+  .pro-report-hero-actions .btn,
+  .pro-note-form-foot .btn,
+  .pro-panel-head-actions .btn,
+  .pro-inspection-record-actions .btn,
+  .pro-edit-inspection-form .btn {
+    min-height: 44px;
+  }
+
+  .pro-report-load-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
   }
 
   .pro-observation {
@@ -7273,6 +7295,15 @@
 
   .pro-detail-back {
     gap: 7px;
+  }
+
+  .pro-report-load-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .pro-report-load-actions .btn {
+    justify-content: center;
   }
 
   .pro-detail-ticket {

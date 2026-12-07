@@ -12,6 +12,10 @@
       "destination": "/api/uploads/:filename"
     },
     {
+      "source": "/api/pro/:path*",
+      "destination": "/api/pro/[...]?__route=:path*"
+    },
+    {
       "source": "/:path((?!api/|uploads/).*)",
       "destination": "/"
     }

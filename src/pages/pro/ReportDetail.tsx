@@ -70,9 +70,14 @@ export default function ReportDetail() {
   const { data, loading, error, reload, setData } = useApiData<ReportDetailResponse>(
     id ? `/api/pro/reports/${id}` : null,
   );
-  const report = data?.report;
+  const report = data?.report.id === Number(id) ? data.report : undefined;
   const { data: orgData } = useApiData<OrganizationResponse>("/api/pro/organization");
-  const { data: treeData, reload: reloadTree } = useApiData<TreeDetail>(
+  const {
+    data: treeData,
+    loading: treeLoading,
+    error: treeError,
+    reload: reloadTree,
+  } = useApiData<TreeDetail>(
     report ? `/api/trees/${report.treeId}` : null,
   );
 
@@ -113,13 +118,18 @@ export default function ReportDetail() {
     setEditFollowUp(editTarget.followUpDate || "");
   }, [editTarget]);
 
-  if (loading && !data) return <PageLoader label="Opening the case file…" />;
-  if (error && !data) {
+  if (loading && !report) return <PageLoader label="Opening the case file…" />;
+  if (error && !report) {
     return (
       <ErrorState
         title="This report could not be opened"
         message={error}
-        action={<Link to="/pro/reports" className="btn btn-primary">Back to report inbox</Link>}
+        action={
+          <div className="pro-report-load-actions">
+            <button type="button" className="btn btn-primary" onClick={() => void reload()}>Try again</button>
+            <Link to="/pro/reports" className="btn btn-secondary">Back to report inbox</Link>
+          </div>
+        }
       />
     );
   }
@@ -382,7 +392,18 @@ export default function ReportDetail() {
             ) : (
               <div className="pro-mini-empty">
                 <Eye size={20} />
-                <p>{treeData ? "No earlier observations are recorded for this tree." : "Loading prior observations…"}</p>
+                <p>
+                  {treeError
+                    ? "Earlier observations could not be loaded."
+                    : treeLoading
+                      ? "Loading prior observations…"
+                      : "No earlier observations are recorded for this tree."}
+                </p>
+                {treeError ? (
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => void reloadTree()}>
+                    Try again
+                  </button>
+                ) : null}
               </div>
             )}
           </section>
