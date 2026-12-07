@@ -64,7 +64,9 @@ export function useApiData<T>(path: string | null) {
       const currentData = current.path === path ? current.data : null;
       return {
         path,
-        data: typeof value === "function" ? value(currentData) : value,
+        data: typeof value === "function"
+          ? (value as (previous: T | null) => T | null)(currentData)
+          : value,
         loading: false,
         error: null,
       };
